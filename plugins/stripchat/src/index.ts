@@ -260,6 +260,23 @@ function extractJsonAfter(html: string, marker: string): unknown {
 
 // ---- cam/model data -------------------------------------------------------
 
+/**
+ * ponytail: typed fetch failures — the host's monitoring contract needs to
+ * know whether a failed check is DEFINITIVE (model does not exist) or a
+ * TRANSPORT failure (site unreachable / WAF block page). A transport failure
+ * is neither live nor offline, so getLiveStatus reports it via
+ * LiveStatus.unknown instead of silently marking the creator offline
+ * (issue #1: every swallowed error became a confident "Offline").
+ */
+class TransportError extends Error {}
+class ModelNotFoundError extends Error {}
+
+// ponytail: best-effort live belief per username, from the last DEFINITIVE
+// check — feeds LiveStatus.lastKnownLive on degraded checks so the host's
+// auto-record pipeline still fires for creators that ARE live while the
+// transport is flaky.
+const lastDefinitiveLive = new Map<string, boolean>();
+
 interface CamInfo {
   modelId?: number;
   username?: string;
@@ -279,33 +296,6 @@ interface CamInfo {
     frameFormat?: string;     // 'FISHEYE' | 'PANORAMIC' | 'CIRCULAR'
     horizontalAngle?: number; // fisheye lens FOV in degrees
   };
-}
-
-/**
- * ponytail: doppiocdn serves UNSIGNED playlist paths alongside the signed
- * ones the web player uses:
- *   https://media-hls.doppiocdn.org/b-hls-{NN}/{modelId}/{modelId}_auto.m3u8
- * These need no pkey token — just browser-like headers — and stay valid for
- * the whole stream (the edge 302-redirects to the current shard). Signed
- * pkey URLs expire within minutes, so we never reuse those.
- */
-function hlsCandidates(modelId: number, serverHint?: string): string[] {
-  const urls: string[] = [];
-  const seen = new Set<string>();
-  const push = (server: string): void => {
-    const n = server.replace(/^b-hls-/i, '').replace(/\D/g, '');
-    if (!n) return;
-    for (const name of [`${modelId}_auto`, `${modelId}`]) {
-      const u = `https://media-hls.doppiocdn.org/b-hls-${n}/${modelId}/${name}.m3u8`;
-      if (!seen.has(u)) {
-        seen.add(u);
-        urls.push(u);
-      }
-    }
-  };
-  if (serverHint) push(serverHint);
-  for (let s = 1; s <= 30; s++) push(String(s));
-  return urls;
 }
 
 /**
@@ -469,17 +459,100 @@ async function probeMaster(url: string): Promise<boolean> {
   }
 }
 
-/** Probe candidate unsigned master playlists until one responds. */
-async function findWorkingMaster(modelId: number, serverHint?: string): Promise<string> {
-  for (const url of hlsCandidates(modelId, serverHint)) {
-    if (await probeMaster(url)) {
-      ctx?.logger.debug(`stripchat: working master playlist: ${url}`);
-      return url;
+/**
+ * ponytail: detect via a REAL headless browser when plain HTTP is blocked.
+ * Cloudflare's WAF fingerprints Node's TLS — it 403/418-blocks the cam API
+ * and can serve challenge/interstitial pages for room pages too, while the
+ * health check (root) still passes. The browser gets a real fingerprint and
+ * its own cookie jar, so room pages load and the inline
+ * window.__PRELOADED_STATE__ blob carries the same viewCam data.
+ */
+async function fetchCamDataViaBrowser(username: string): Promise<CamInfo | null> {
+  let browser: import('playwright-core').Browser | null = null;
+  try {
+    browser = await launchHeadlessBrowser();
+    const context = await browser.newContext({
+      userAgent: getUserAgent(),
+      viewport: { width: 1280, height: 720 },
+    });
+    const cookieEntries = Object.entries(cookieJar);
+    if (cookieEntries.length > 0) {
+      await context.addCookies(
+        cookieEntries.map(([name, value]) => ({
+          name,
+          value,
+          domain: `.${new URL(getBase()).hostname}`,
+          path: '/',
+          secure: true,
+        })),
+      );
+    }
+    const page = await context.newPage();
+    await blockHeavyResources(page);
+    await page.goto(`${getBase()}/${encodeURIComponent(username)}`, {
+      waitUntil: 'domcontentloaded',
+      timeout: 30_000,
+    });
+    // ponytail: give the SPA a moment to hydrate before reading the state blob.
+    await page.waitForTimeout(2_000).catch(() => undefined);
+    // ponytail: the SPA DELETES window.__PRELOADED_STATE__ once hydrated, so
+    // read the inline assignment script instead — it stays in the DOM.
+    const raw = await page.evaluate((): string | null => {
+      // (no DOM lib in tsconfig — reach the DOM through an untyped cast)
+      const doc = globalThis as unknown as {
+        document?: {
+          querySelectorAll: (sel: string) => { forEach: (cb: (el: { textContent: string | null }) => void) => void };
+        };
+      };
+      if (doc.document !== undefined) {
+        let found: string | null = null;
+        doc.document.querySelectorAll('script').forEach((s) => {
+          if (found !== null) return;
+          const t = s.textContent ?? '';
+          const marker = 'window.__PRELOADED_STATE__ = ';
+          const idx = t.indexOf(marker);
+          if (idx !== -1) found = t.slice(idx + marker.length).replace(/;\s*$/, '');
+        });
+        if (found !== null) return found;
+      }
+      const g = (globalThis as unknown as { __PRELOADED_STATE__?: unknown }).__PRELOADED_STATE__;
+      return typeof g === 'object' && g !== null ? JSON.stringify(g) : null;
+    });
+    if (raw === null) {
+      ctx?.logger.warn('stripchat: browser-rendered room page carries no __PRELOADED_STATE__');
+      return null;
+    }
+    const info = camInfoFromPageState(JSON.parse(raw) as unknown);
+    if (info === null) {
+      ctx?.logger.warn('stripchat: browser-rendered state has no viewCam/model data');
+      return null;
+    }
+    ctx?.logger.debug(
+      `stripchat: browser page-state model=${info.modelId} live=${info.isLive}`,
+    );
+    return info;
+  } catch (e) {
+    ctx?.logger.warn(`stripchat: browser-based detection failed: ${e}`);
+    return null;
+  } finally {
+    if (browser !== null) {
+      try { await browser.close(); } catch { /* already closed */ }
     }
   }
-  throw new Error(
-    `No reachable HLS playlist for model ${modelId} (tried unsigned b-hls paths)`,
+}
+
+// ponytail: serialize browser-based detection — a batch of monitoring checks
+// must not stampede into several Chromium launches at once on small machines.
+let detectChain: Promise<CamInfo | null> = Promise.resolve(null);
+function fetchCamDataViaBrowserLocked(username: string): Promise<CamInfo | null> {
+  const run = detectChain
+    .catch(() => null)
+    .then(() => fetchCamDataViaBrowser(username));
+  detectChain = run.then(
+    () => null,
+    () => null,
   );
+  return run;
 }
 
 /**
@@ -662,17 +735,32 @@ function camInfoFromPageState(state: unknown): CamInfo | null {
 }
 
 /**
+ * ponytail: the cam API rejects scripted requests without a uniq nonce
+ * (upstream parity with StreaMonitor) — cheap to send, avoids one 4xx class.
+ */
+function camApiUrl(username: string): string {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let uniq = '';
+  for (let i = 0; i < 16; i++) uniq += chars[Math.floor(Math.random() * chars.length)];
+  return `${getBase()}/api/front/v2/models/username/${encodeURIComponent(username)}/cam?uniq=${uniq}`;
+}
+
+/**
  * Resolve model ID + live state for a username.
  * Primary: JSON cam API. Fallback: scrape window.__PRELOADED_STATE__ off the
  * room page (the site is a SPA — the state blob always carries model data).
+ * Last resort: a real headless browser (issue #1 — Cloudflare fingerprints
+ * Node's TLS and blocks the scripted paths even while the health-check root
+ * page passes; a real browser passes the same checks the user's browser does).
+ *
+ * Throws ModelNotFoundError (definitive: model does not exist) or
+ * TransportError (NEITHER live nor offline — the site could not be reached)
+ * so getLiveStatus can honor the host's degraded-check contract.
  */
 async function fetchCamData(username: string): Promise<CamInfo> {
   const base = getBase();
   try {
-    const res = await httpGet(
-      `${base}/api/front/v2/models/username/${encodeURIComponent(username)}/cam`,
-      { Accept: 'application/json' },
-    );
+    const res = await httpGet(camApiUrl(username), { Accept: 'application/json' });
     if (res.status === 200 && res.body.trim().startsWith('{')) {
       const info = camInfoFromApi(JSON.parse(res.body) as unknown);
       if (info) {
@@ -682,20 +770,46 @@ async function fetchCamData(username: string): Promise<CamInfo> {
         return info;
       }
     }
-    ctx?.logger.debug(`stripchat: cam api unusable (status ${res.status})`);
+    ctx?.logger.warn(`stripchat: cam api unusable (status ${res.status}) — falling back to the room page`);
   } catch (e) {
-    ctx?.logger.debug(`stripchat: cam api failed: ${e}`);
+    ctx?.logger.warn(`stripchat: cam api failed: ${e} — falling back to the room page`);
   }
 
-  const res = await httpGet(`${base}/${encodeURIComponent(username)}`);
-  if (res.status === 404) throw new Error(`Model ${username} not found`);
-  const state = extractJsonAfter(res.body, '__PRELOADED_STATE__');
-  const info = state !== null ? camInfoFromPageState(state) : null;
-  if (!info) throw new Error(`Could not resolve model data for ${username}`);
-  ctx?.logger.debug(
-    `stripchat: page-state model=${info.modelId} live=${info.isLive} hint=${info.serverHint ?? '-'}`,
+  try {
+    const res = await httpGet(`${base}/${encodeURIComponent(username)}`);
+    if (res.status === 404) {
+      throw new ModelNotFoundError(`Model ${username} not found`);
+    }
+    if (res.status !== 200) {
+      throw new TransportError(`Room page HTTP ${res.status}`);
+    }
+    const state = extractJsonAfter(res.body, '__PRELOADED_STATE__');
+    const info = state !== null ? camInfoFromPageState(state) : null;
+    if (info) {
+      ctx?.logger.debug(
+        `stripchat: page-state model=${info.modelId} live=${info.isLive} hint=${info.serverHint ?? '-'}`,
+      );
+      return info;
+    }
+    // ponytail: 200 but no usable state = WAF block/interstitial page, not a
+    // definitive answer about the model.
+    ctx?.logger.warn(
+      `stripchat: room page returned no parseable state (${res.body.length} bytes) — plain HTTP likely WAF-blocked`,
+    );
+  } catch (e) {
+    if (e instanceof ModelNotFoundError) throw e;
+    if (e instanceof TransportError) {
+      ctx?.logger.warn(`stripchat: room page fetch degraded: ${e}`);
+    } else {
+      ctx?.logger.warn(`stripchat: room page fetch failed: ${e}`);
+    }
+  }
+
+  const viaBrowser = await fetchCamDataViaBrowserLocked(username);
+  if (viaBrowser) return viaBrowser;
+  throw new TransportError(
+    `Stripchat unreachable for ${username} (plain HTTP and headless browser both failed)`,
   );
-  return info;
 }
 
 // ---- creator listing helpers ---------------------------------------------
@@ -911,7 +1025,13 @@ const plugin: Plugin = {
         try {
           const info = await fetchCamData(username);
           return creatorFromUsername(info.username ?? username, info);
-        } catch {
+        } catch (e) {
+          // ponytail: not-found is a real answer (bad username); a transport
+          // failure must be visible in the logs — previously every failure
+          // collapsed into a silent null ("creator not found").
+          if (!(e instanceof ModelNotFoundError)) {
+            ctx?.logger.warn(`stripchat: resolving creator ${username} failed: ${e}`);
+          }
           return null;
         }
       },
@@ -923,27 +1043,35 @@ const plugin: Plugin = {
         ctx?.logger.debug(`stripchat: checking live status for ${username}`);
         try {
           const info = await fetchCamData(username);
+          lastDefinitiveLive.set(username, info.isLive);
           if (!info.isLive) return { isLive: false };
-          // Resolve a fresh playable URL so the host can record immediately.
-          let streamUrl: string | undefined;
-          if (info.modelId !== undefined) {
-            try {
-              const master = await findWorkingMaster(info.modelId, info.serverHint);
-              streamUrl = (await resolveBestVariant(master)).url;
-            } catch (e) {
-              ctx?.logger.debug(`stripchat: live but no playlist yet: ${e}`);
-            }
-          }
           return {
             isLive: true,
             title: info.title ?? `${username} is live`,
             thumbnail: info.snapshot,
             viewerCount: info.viewers,
-            streamUrl,
+            // ponytail: deliberately NO streamUrl here — the check-time URL is
+            // never recordable (unsigned paths serve the /cpa/ promo loop;
+            // signed pkey URLs are MOUFLON-obfuscated and expire in minutes).
+            // The host records via extractStream, which mints a fresh working
+            // URL — recording the hint URL produced dummy promo "recordings".
           };
         } catch (e) {
-          ctx?.logger.debug(`stripchat: ${username} check failed: ${e}`);
-          return { isLive: false };
+          if (e instanceof ModelNotFoundError) {
+            lastDefinitiveLive.set(username, false);
+            ctx?.logger.warn(`stripchat: ${username} does not exist on Stripchat`);
+            return { isLive: false };
+          }
+          // ponytail: transport failure — NEITHER live nor offline. Previously
+          // every blocked/unreachable request silently became "Offline", so a
+          // WAF block turned every live creator permanently offline while the
+          // health check (root page) kept saying "healthy".
+          ctx?.logger.warn(`stripchat: live check for ${username} degraded (site unreachable): ${e}`);
+          return {
+            isLive: false,
+            unknown: true,
+            lastKnownLive: lastDefinitiveLive.get(username) === true,
+          };
         }
       },
     },
@@ -1085,13 +1213,31 @@ const plugin: Plugin = {
         const start = Date.now();
         try {
           const res = await httpGet(`${getBase()}/`);
+          if (res.status !== 200) {
+            return { healthy: false, message: `HTTP ${res.status}`, latencyMs: Date.now() - start };
+          }
+          // ponytail: the root page passing does NOT mean live detection can
+          // work — Cloudflare blocks the cam API / room pages separately
+          // (issue #1: health said "healthy" while every check 403'd). Probe
+          // the discovery API the plugin actually depends on so health
+          // reflects what detection needs, not just "the site answered".
+          const api = await httpGet(`${getBase()}/api/front/v2/models?primaryTag=girls&limit=1`, {
+            Accept: 'application/json',
+          });
+          if (api.status === 200 && api.body.trim().startsWith('{')) {
+            return {
+              healthy: true,
+              message: 'Stripchat reachable (data API OK)',
+              latencyMs: Date.now() - start,
+            };
+          }
           return {
-            healthy: res.status === 200,
-            message: res.status === 200 ? 'Stripchat reachable' : `HTTP ${res.status}`,
+            healthy: false,
+            message: `Stripchat reachable but the data API is blocked (HTTP ${api.status}) — live detection will not work from this network`,
             latencyMs: Date.now() - start,
           };
         } catch (e) {
-          return { healthy: false, message: String(e) };
+          return { healthy: false, message: String(e), latencyMs: Date.now() - start };
         }
       },
     },

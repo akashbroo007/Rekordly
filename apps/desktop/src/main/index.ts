@@ -1068,7 +1068,12 @@ async function bootstrap(): Promise<void> {
         }
       }
       if (stream === null) {
-        if (event.data?.streamUrl === undefined) {
+        // ponytail: the event's streamUrl is only trustworthy from a FRESH
+        // check — on degraded retries it is copied from the job's stale
+        // lastResult, and recording it is how a Stripchat promo-loop dummy
+        // video got saved (extraction failed → stale unsigned URL recorded).
+        // Degraded retries stay URL-less: re-arm and let a clean check retry.
+        if (degradedRetry || event.data?.streamUrl === undefined) {
           // ponytail: degraded retries stay quiet — a notification per retry
           // window would spam while the site is unreachable; the next check
           // retries automatically.

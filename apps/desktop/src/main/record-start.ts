@@ -17,6 +17,7 @@
 import type { CreatorRecord, CreatorRepo } from '@rekordly/database';
 import type { MonitoringService, PluginManager, RecordingService } from '@rekordly/core';
 import type { StreamObject } from '@rekordly/shared';
+import type { LiveStatus } from '@rekordly/plugin-sdk';
 import type {
   RecordAllLiveOptionsDto,
   RecordAllLiveOutcomeDto,
@@ -92,54 +93,65 @@ export async function startRecordingForCreator(
   const job = jobs.find((j) => j.creatorId === monitorId);
   const managed = deps.pluginManager.get(creator.pluginId);
   const liveDetection = managed?.instance?.capabilities.liveDetection;
-  let lastResult = job?.lastResult;
-  if (lastResult?.streamUrl === undefined) {
-    if (liveDetection === undefined) {
-      throw new NotLiveError(creator.displayName);
-    }
-    const status = await liveDetection.getLiveStatus(monitorId);
-    if (!status.isLive) {
-      throw new NotLiveError(creator.displayName);
-    }
-    lastResult = {
-      isLive: true,
-      title: status.title,
-      thumbnail: status.thumbnail,
-      viewerCount: status.viewerCount,
-      streamUrl: status.streamUrl,
-      startedAt: status.startedAt,
-      checkedAt: new Date().toISOString(),
-      durationMs: 0,
-    };
+
+  // ponytail: always ask the plugin fresh — the monitoring job's cached
+  // lastResult can be hours old, and a stale check-time streamUrl is (a)
+  // expired for every live platform and (b) for Stripchat the unsigned
+  // promo playlist — recording it saved a dummy "STRIPCHAT.COM" ad loop
+  // instead of the stream. Cached metadata (title/thumbnail) is still used
+  // when the fresh check cannot answer.
+  let status: LiveStatus | null = null;
+  try {
+    status = (await liveDetection?.getLiveStatus(monitorId)) ?? null;
+  } catch {
+    status = null; // fall back to cached metadata below
   }
+  // ponytail: a DEGRADED check (site unreachable) is neither live nor
+  // offline — when the plugin still believes the creator is live, attempt
+  // extraction anyway instead of refusing with "not live".
+  const degradedLive = status?.unknown === true && status.lastKnownLive === true;
+  if (status !== null && !status.isLive && !degradedLive) {
+    throw new NotLiveError(creator.displayName);
+  }
+  const lastResult = job?.lastResult;
 
   // Prefer the plugin's extractStream — for platforms like Stripchat the
   // live-check URL is not directly recordable (MOUFLON-obfuscated segments);
   // extractStream returns a prepared StreamObject (local de-obfuscating
   // proxy URL, headers, cookies).
   let stream: StreamObject | null = null;
+  let extractionError: unknown = null;
   const extract = managed?.instance?.capabilities.streamExtraction;
   if (extract !== undefined) {
     try {
       stream = await extract.extractStream(monitorId, {
         streamType: startOptions.streamType,
       });
-    } catch {
-      /* fall back to the live-check URL below */
+    } catch (err) {
+      extractionError = err;
     }
   }
   if (stream === null) {
-    if (lastResult.streamUrl === undefined) {
+    // ponytail: only a streamUrl from the check that JUST ran is safe to
+    // record — never the cached one (stale, and Stripchat's is the promo
+    // loop). With no fresh URL, surface the real extraction error (the
+    // dialog shows why) instead of saving junk.
+    const fallbackUrl = status?.streamUrl;
+    if (fallbackUrl === undefined) {
+      if (extractionError instanceof Error) throw extractionError;
+      if (extractionError !== null) {
+        throw new Error(String(extractionError));
+      }
       throw new NotLiveError(creator.displayName);
     }
     stream = {
       creatorId: creator.id,
       creatorName: creator.displayName,
       platformId: job?.pluginId ?? creator.pluginId,
-      title: lastResult.title ?? `${creator.displayName} live`,
-      streamUrl: lastResult.streamUrl,
-      thumbnail: lastResult.thumbnail,
-      startedAt: lastResult.startedAt,
+      title: lastResult?.title ?? status?.title ?? `${creator.displayName} live`,
+      streamUrl: fallbackUrl,
+      thumbnail: status?.thumbnail ?? lastResult?.thumbnail,
+      startedAt: status?.startedAt,
     };
   } else {
     // extractStream returns the monitor id ("plugin:username") as creatorId,
