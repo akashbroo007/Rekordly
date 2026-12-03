@@ -33,6 +33,9 @@ importers:
       '@rekordly/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
+      '@rekordly/recorder':
+        specifier: workspace:*
+        version: link:../../packages/recorder
       '@rekordly/shared':
         specifier: workspace:*
         version: link:../../packages/shared

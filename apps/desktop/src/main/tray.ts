@@ -5,6 +5,12 @@ import { appIconPng } from './icons';
 export interface TrayControllerOptions {
   getWindow: () => BrowserWindow | null;
   logger: Logger;
+  /** Session capture actions — Start/Stop + live rung in the menu. */
+  sessionCapture?: {
+    start: () => Promise<void>;
+    stop: () => Promise<void>;
+    isRecording: () => boolean;
+  };
 }
 
 /**
@@ -38,6 +44,43 @@ export class TrayController {
     this.tray.setToolTip(status.length > 0 ? `Rekordly — ${status}` : 'Rekordly');
   }
 
+  /**
+   * Session capture: reflect the active acquisition rung in the menu and
+   * tooltip, and keep Start/Stop one click away.
+   */
+  setCaptureStatus(rung: string | null, recording: boolean, label: string): void {
+    this.captureRung = rung;
+    this.captureRecording = recording;
+    this.captureLabel = label;
+    if (this.tray === null) return;
+    this.tray.setContextMenu(this.buildMenu());
+    if (recording && rung !== null) {
+      this.tray.setToolTip(`Rekordly — capturing via ${rung} (${label})`);
+    }
+  }
+
+  private captureRung: string | null = null;
+  private captureRecording = false;
+  private captureLabel = '';
+
+  private captureMenuItems(): Electron.MenuItemConstructorOptions[] {
+    const capture = this.options.sessionCapture;
+    if (capture === undefined) return [];
+    const stateLine = this.captureRecording
+      ? `Capturing — ${this.captureRung ?? ''} ${this.captureLabel}`.trim()
+      : 'Session capture: idle';
+    return [
+      { label: stateLine, enabled: false },
+      {
+        label: this.captureRecording ? 'Stop capture' : 'Start capture',
+        click: () => {
+          void (this.captureRecording ? capture.stop() : capture.start()).catch(() => undefined);
+        },
+      },
+      { type: 'separator' as const },
+    ];
+  }
+
   destroy(): void {
     if (this.tray === null) return;
     this.tray.destroy();
@@ -53,6 +96,7 @@ export class TrayController {
           this.showMainWindow();
         },
       },
+      ...this.captureMenuItems(),
       { type: 'separator' },
       {
         label: 'Quit',

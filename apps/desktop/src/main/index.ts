@@ -66,6 +66,9 @@ import { startLagProbe } from './lag-probe';
 import { refreshCreatorAvatar } from './creator-avatars';
 import { initAppUpdater } from './updater';
 import { registerMediaScheme, registerMediaProtocolHandler } from './media-protocol';
+import { SessionCaptureService } from './session-capture';
+import { rungLabel } from './session-capture/ladder';
+import type { CaptureRungDto } from '@rekordly/shared/contracts';
 
 // ponytail: privileged schemes must be registered before app ready.
 registerMediaScheme();
@@ -839,6 +842,25 @@ async function bootstrap(): Promise<void> {
   trayController = new TrayController({ getWindow: () => mainWindow, logger });
   const tray = trayController;
 
+  // ponytail: session capture — the DVR with a viewfinder. Its handlers
+  // close over live capture state, so the service attaches its own IPC in
+  // start(); the tray gets Start/Stop + the active acquisition rung.
+  const sessionCapture = new SessionCaptureService({
+    logger,
+    getWindow: () => mainWindow,
+    userDataDir: dirs.userData,
+    recordingsDir: dirs.recordingsDir,
+    recordingRepo,
+    ffmpeg,
+    notifications,
+    onRungChanged: (rung: CaptureRungDto | null, recording) => {
+      tray.setCaptureStatus(rung, recording, rung !== null ? rungLabel(rung) : '');
+    },
+  });
+  sessionCapture.on('event', (event) => {
+    sendToRenderer(IPC_CHANNELS.sessionCaptureEvent, event);
+  });
+
   // Start monitoring on app ready
   // ponytail: stale rows from a force-killed session must not block boot —
   // a throw here used to prevent window creation entirely (headless lock holder).
@@ -1576,6 +1598,12 @@ async function bootstrap(): Promise<void> {
     jobRepo,
   });
 
+  try {
+    sessionCapture.start();
+  } catch (err) {
+    logger.error({ err }, 'session capture failed to start — feature disabled this run');
+  }
+
   // ponytail: starts the in-app update checker (GitHub Releases). Only the
   // packaged NSIS build self-updates; dev/portable stay idle (banner hides).
   let appUpdater: ReturnType<typeof initAppUpdater> | null = null;
@@ -1674,6 +1702,11 @@ async function bootstrap(): Promise<void> {
         tor.stop();
       } catch {
         /* stopping the proxy must not block quit */
+      }
+      try {
+        sessionCapture.destroy();
+      } catch {
+        /* stopping the capture must not block quit */
       }
       try {
         database.close();

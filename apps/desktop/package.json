@@ -20,6 +20,7 @@
     "@rekordly/core": "workspace:*",
     "@rekordly/database": "workspace:*",
     "@rekordly/plugin-sdk": "workspace:*",
+    "@rekordly/recorder": "workspace:*",
     "@rekordly/shared": "workspace:*",
     "@rekordly/ui": "workspace:*",
     "@tanstack/react-query": "^5.66.0",

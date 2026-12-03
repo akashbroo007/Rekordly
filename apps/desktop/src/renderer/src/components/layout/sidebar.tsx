@@ -5,6 +5,7 @@ import {
   LayoutDashboard,
   Library,
   Puzzle,
+  Radio,
   ScrollText,
   Settings,
   Shield,
@@ -55,6 +56,9 @@ const NAV_GROUPS: readonly NavItem[][] = [
       tone: 'error',
     },
     { to: '/library', label: 'Library', icon: Library, tourId: 'nav-library' },
+  ],
+  [
+    { to: '/session-capture', label: 'Session Capture', icon: Radio, tourId: 'nav-session-capture' },
   ],
   [
     { to: '/downloads', label: 'Downloads', icon: Download, tourId: 'nav-downloads', badge: 'active-downloads', tone: 'primary' },

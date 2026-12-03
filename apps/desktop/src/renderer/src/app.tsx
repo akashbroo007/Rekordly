@@ -19,6 +19,7 @@ import { LogsPage } from './pages/logs';
 import { PluginsPage } from './pages/plugins';
 import { ProxyPage } from './pages/proxy';
 import { RecordingsPage } from './pages/recordings';
+import { SessionCapturePage } from './pages/session-capture';
 import { SettingsPage } from './pages/settings';
 import { useThemeStore } from './stores/theme-store';
 import { logger } from './lib/logger';
@@ -83,6 +84,7 @@ function AppShell() {
               <Route index element={<DashboardPage />} />
               <Route path="creators" element={<CreatorsPage />} />
               <Route path="recordings" element={<RecordingsPage />} />
+            <Route path="session-capture" element={<SessionCapturePage />} />
               <Route path="library" element={<LibraryPage />} />
               <Route path="downloads" element={<DownloadsPage />} />
               <Route path="uploads" element={<UploadsPage />} />
