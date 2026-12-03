@@ -24,17 +24,58 @@ export interface RenditionCandidate {
 }
 
 export interface RenditionHarvest {
-  /** Best probed URL (verbatim), or null when nothing returned 200. */
+  /** Best probed LIVE URL (verbatim), or null when nothing served a live stream. */
   chosenUrl: string | null;
   chosenBlurred: boolean;
   chosenResolution: number | null;
   seen: string[];
   /** True when the chosen URI contains `_blurred`. */
   blurred: boolean;
+  /**
+   * True when candidates existed but EVERY one resolved to the promo/ad VOD
+   * (stripchat's CDN 302s ALL rendition URLs — blurred and not — to the
+   * `/cpa/` loop whenever the real stream is unavailable to a spectator).
+   * Recording that would capture the dummy video, never the show.
+   */
+  advertOnly: boolean;
   at: number;
 }
 
 const PROBE_TIMEOUT_MS = 3_000;
+
+/**
+ * Live-vs-dummy classification of a playlist body. A live cam feed is ALWAYS
+ * a sliding-window live playlist; the promo loop is a VOD that answers 200
+ * through the very same rendition URLs, so the status code alone is useless.
+ * Same rules the stripchat plugin applies (plugins/stripchat/src/index.ts).
+ */
+export interface PlaylistClassification {
+  live: boolean;
+  /** `#EXT-X-MOUFLON-ADVERT` tag, or the final (post-redirect) URL is the /cpa/ loop. */
+  advert: boolean;
+  /** `#EXT-X-PLAYLIST-TYPE:VOD` or `#EXT-X-ENDLIST` — a finished loop, not a live window. */
+  vod: boolean;
+  /** Post-redirect final URL, when known. */
+  finalUrl: string | null;
+}
+
+export async function classifyPlaylist(session: Session, url: string): Promise<PlaylistClassification | null> {
+  try {
+    const response = await session.fetch(url, {
+      headers: { 'User-Agent': browserUserAgent() },
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    if (response.status !== 200) return null;
+    const body = await response.text();
+    if (!body.startsWith('#EXTM3U')) return null;
+    const finalUrl = response.url;
+    const advert = body.includes('#EXT-X-MOUFLON-ADVERT') || finalUrl.includes('/cpa/');
+    const vod = body.includes('#EXT-X-PLAYLIST-TYPE:VOD') || body.includes('#EXT-X-ENDLIST');
+    return { live: !advert && !vod, advert, vod, finalUrl };
+  } catch {
+    return null;
+  }
+}
 const RESOLUTION_LADDER = [2160, 1440, 1080, 720, 480, 360, 240] as const;
 const PROCESS_TTL_MS = 5_000;
 
@@ -123,34 +164,39 @@ export class RenditionHarvester {
       return rb - ra;
     });
 
-    // 3. copy the best that returns 200.
+    // 3. copy the best LIVE candidate — a 200 alone is not enough: the promo
+    // ad VOD answers 200 through the same rendition URLs. Reject advert/VOD
+    // bodies (this is the dummy-video fix).
     let chosenUrl: string | null = null;
     let chosen: RenditionCandidate | null = null;
+    let probed = 0;
+    let allAdvert = true;
     for (const candidate of ranked) {
-      const ok = await probePlaylist(this.session, candidate.url);
-      if (ok) {
+      const classification = await classifyPlaylist(this.session, candidate.url);
+      if (classification === null) continue;
+      probed++;
+      if (classification.live) {
         chosen = candidate;
         chosenUrl = candidate.url;
+        allAdvert = false;
         break;
       }
+      if (!classification.advert && !classification.vod) allAdvert = false;
     }
 
     // 5. pkey recovery when the query is lost.
     const pkey = extractPkey(body);
-    if (pkey !== null) {
-      if (chosenUrl !== null && !hasQuery(chosenUrl)) {
-        chosenUrl = appendPkey(chosenUrl, pkey);
-      } else if (chosenUrl === null && !hasQuery(url)) {
-        chosenUrl = appendPkey(url, pkey);
-      }
+    if (pkey !== null && chosenUrl !== null && !hasQuery(chosenUrl)) {
+      chosenUrl = appendPkey(chosenUrl, pkey);
     }
 
     const harvest: RenditionHarvest = {
-      chosenUrl: chosenUrl ?? url,
+      chosenUrl,
       chosenBlurred: chosen?.blurred ?? false,
       chosenResolution: chosen?.resolution ?? currentRes,
       seen,
       blurred: chosenUrl !== null && chosenUrl.includes('_blurred'),
+      advertOnly: probed > 0 && allAdvert,
       at: Date.now(),
     };
     this.logger.debug(
@@ -174,19 +220,6 @@ async function fetchPlaylist(session: Session, url: string): Promise<string | nu
     return text.startsWith('#EXTM3U') ? text : null;
   } catch {
     return null;
-  }
-}
-
-/** Light liveness check: a playlist URL that answers 200. */
-async function probePlaylist(session: Session, url: string): Promise<boolean> {
-  try {
-    const response = await session.fetch(url, {
-      headers: { 'User-Agent': browserUserAgent() },
-      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-    });
-    return response.status === 200;
-  } catch {
-    return false;
   }
 }
 

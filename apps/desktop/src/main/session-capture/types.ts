@@ -51,7 +51,8 @@ export interface CaptureMarker {
     | 'segment'
     | 'offline-stop'
     | 'disk-floor'
-    | 'black-frames';
+    | 'black-frames'
+    | 'advert-detected';
   /** Epoch ms when the marker was appended. */
   at: number;
   note?: string;
@@ -83,7 +84,7 @@ export interface CaptureSidecar {
   rung: Rung;
   manifestHost: string | null;
   /** BUG 3: rendition harvest outcome for the session. */
-  renditions: { seen: string[]; chosen: string | null; blurred: boolean };
+  renditions: { seen: string[]; chosen: string | null; blurred: boolean; advertOnly: boolean };
   durationSeconds: number | null;
   codec: { video: string | null; audio: string | null; resolution: string | null } | null;
   parts: Array<{ file: string; rung: Rung; note?: string }>;

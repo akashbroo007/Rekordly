@@ -131,7 +131,7 @@ export function emptySidecar(dirName: string): CaptureSidecar {
     rungHistory: [],
     rung: 'R1',
     manifestHost: null,
-    renditions: { seen: [], chosen: null, blurred: false },
+    renditions: { seen: [], chosen: null, blurred: false, advertOnly: false },
     durationSeconds: null,
     codec: null,
     parts: [],

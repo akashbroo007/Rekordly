@@ -50,6 +50,13 @@ export interface CaptureSessionOptions {
   startOptions: PartStartOptions;
   /** Re-grab the freshest manifest for this surface (token rotation, expiry). */
   getFreshManifest: (rung: Rung) => { url: string; host: string } | null;
+  /**
+   * Liveness gate: a manifest URL only counts when its body is a live
+   * playlist. The promo/ad VOD answers 200 through the same rendition URLs
+   * whenever the real stream is unavailable — recording it captures the
+   * dummy video, never the show.
+   */
+  verifyLiveManifest: (url: string) => Promise<boolean>;
   getFreeDiskBytes: (dir: string) => Promise<number | null>;
   onSidecarUpdate: (sidecar: CaptureSidecar) => void;
 }
@@ -164,6 +171,29 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
       await this.stop('failed');
       return;
     }
+    if (!isScreen && opts.manifestUrl !== undefined) {
+      // Dummy-video gate: never spawn ffmpeg onto the promo loop. If the
+      // launch URL is the ad, try the freshest intercepted manifest once;
+      // if that is the ad too, the surface is not being served — stop.
+      let live = await this.options.verifyLiveManifest(opts.manifestUrl);
+      if (!live) {
+        const fresh = this.options.getFreshManifest(this.currentRung);
+        if (fresh !== null && (await this.options.verifyLiveManifest(fresh.url))) {
+          opts.manifestUrl = fresh.url;
+          live = true;
+        }
+      }
+      if (!live) {
+        this.options.logger.warn({ rung: this.currentRung }, 'manifest is the promo/ad VOD — refusing to record the dummy');
+        this.pushMarker({
+          type: 'advert-detected',
+          at: Date.now(),
+          note: 'playlist resolved to the promo/ad VOD — nothing recorded from this surface',
+        });
+        await this.stop('stream-ended');
+        return;
+      }
+    }
     const args = isScreen ? this.screenArgs(opts, partPath) : this.manifestArgs(opts, partPath);
     this.options.logger.info(
       { rung: this.currentRung, part: this.partIndex, input: isScreen ? opts.screenInput?.kind : 'manifest' },
@@ -217,9 +247,12 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
     }
     if (this.stopped || this.rotating) return;
 
-    // Non-zero exit while the session is live = the surface died
-    // (403/expiry/disconnect). Re-grab and resume as the next part.
-    if (code !== 0) {
+    // ANY close while the session is live = the surface ended — non-zero for
+    // 403/expiry/disconnect, but ALSO code 0: a live feed that flipped to the
+    // promo/ad VOD is copied to its ENDLIST and ffmpeg exits CLEANLY (the
+    // old code ignored clean exits and left a zombie session). Re-grab and
+    // resume as the next part; the launchPart liveness gate rejects the ad.
+    {
       this.restarts++;
       if (this.restarts > MAX_RESTARTS) {
         this.options.logger.warn({ restarts: this.restarts }, 'session capture gave up after repeated failures');
@@ -232,12 +265,11 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
       if (fresh !== null) {
         this.options.startOptions.manifestUrl = fresh.url;
       }
-      this.options.sidecar.markers.push({
+      this.pushMarker({
         type: 'gap',
         at: Date.now(),
         note: `capture child exited (${code}); ${fresh !== null ? 're-grabbed newest manifest' : 'retrying same surface'}`,
       });
-      this.options.onSidecarUpdate(this.options.sidecar);
       this.partIndex++;
       await this.launchPart();
     }

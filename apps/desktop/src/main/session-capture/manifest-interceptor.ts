@@ -171,7 +171,7 @@ export class ManifestInterceptor {
     this.harvests.clear();
   }
 
-  private pick(host?: string): { url: string; host: string; at: number; blurred: boolean; seen: string[] } | null {
+  private pick(host?: string): { url: string; host: string; at: number; blurred: boolean; seen: string[]; advertOnly: boolean } | null {
     const raw: ObservedManifest | null =
       host !== undefined ? (this.newestByHost.get(host) ?? null) : this.newest;
     const harvest: RenditionHarvest | null =
@@ -185,22 +185,31 @@ export class ManifestInterceptor {
         at: harvest.at,
         blurred: harvest.blurred,
         seen: harvest.seen,
+        advertOnly: harvest.advertOnly,
       };
     }
     if (raw !== null && raw !== undefined) {
-      return { url: raw.url, host: raw.host, at: raw.at, blurred: false, seen: [] };
+      return {
+        url: raw.url,
+        host: raw.host,
+        at: raw.at,
+        blurred: false,
+        seen: harvest?.seen ?? [],
+        // The harvest saw candidates but chose none live — the CDN is serving
+        // the promo loop through every rendition URL (dummy-video case).
+        advertOnly: harvest?.advertOnly ?? false,
+      };
     }
     return null;
   }
 
   /** Newest (harvest-preferred) manifest for a host, or across all hosts. */
-  getNewest(host?: string): { url: string; host: string; blurred: boolean; seen: string[] } | null {
-    const found = this.pick(host);
-    return found;
+  getNewest(host?: string): { url: string; host: string; blurred: boolean; seen: string[]; advertOnly: boolean } | null {
+    return this.pick(host);
   }
 
   /** Newest manifest that arrived (or was harvested) after `sinceMs`. */
-  getNewestSince(sinceMs: number, host?: string): { url: string; host: string; blurred: boolean; seen: string[] } | null {
+  getNewestSince(sinceMs: number, host?: string): { url: string; host: string; blurred: boolean; seen: string[]; advertOnly: boolean } | null {
     const found = this.pick(host);
     return found !== null && found.at >= sinceMs ? found : null;
   }

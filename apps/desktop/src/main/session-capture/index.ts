@@ -22,7 +22,8 @@ import { ConsentStore, consentScriptFor } from './consent';
 import { Watcher } from './watcher';
 import { finalizeSession, recoverOrphanedSessions } from './finalize';
 import { sanitizeName } from './sidecar';
-import { initCaptureLog } from './capture-log';
+import { initCaptureLog, logUrl } from './capture-log';
+import { classifyPlaylist } from './renditions';
 import type {
   CaptureMarker,
   CaptureSidecar,
@@ -458,7 +459,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     // allowed only when the whole window passed with zero intercepted
     // playlists (same host first, then any host, because playlists often
     // ride a CDN host that differs from the site).
-    let manifest: { url: string; host: string; blurred: boolean; seen: string[] } | null = null;
+    let manifest: { url: string; host: string; blurred: boolean; seen: string[]; advertOnly: boolean } | null = null;
     const deadline = Date.now() + ARM_PROBE_MS;
     let countdownTimer: NodeJS.Timeout | null = null;
     try {
@@ -507,6 +508,22 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       this.view.attach();
     }
 
+    // Dummy-video gate: when every rendition URL resolves to the promo/ad
+    // VOD, there is NO live surface — recording anything (even R6) captures
+    // the logo-card loop. Report it and leave the target armed.
+    if (manifest?.advertOnly === true) {
+      const reason = 'Only the promo loop is being served — no live surface (model offline or show not visible). Nothing recorded.';
+      this.deps.logger.warn({ creator: target.displayName }, 'manifest harvest is advert-only — refusing to record the dummy');
+      this.deps.onRungChanged(null, false, 'Promo loop only — no live surface, nothing recorded');
+      this.deps.notifications.send({
+        level: 'warn',
+        title: 'No live surface',
+        message: `${target.displayName}: the site is only serving its promo loop right now. The watcher stays armed and will record the moment a real surface appears.`,
+      });
+      this.emitEvent('failed', { targetId: target.id, message: reason });
+      return this.getStatus();
+    }
+
     const rung: Rung = manifest !== null ? (rungForState(state) ?? 'R1') : 'R6';
 
     await this.launchSession({
@@ -516,6 +533,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       manifestHost: manifest?.host ?? null,
       manifestBlurred: manifest?.blurred ?? false,
       renditionsSeen: manifest?.seen ?? [],
+      manifestAdvertOnly: manifest?.advertOnly ?? false,
       viewerRole,
     });
     return this.getStatus();
@@ -528,6 +546,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     manifestHost: string | null;
     manifestBlurred?: boolean;
     renditionsSeen?: string[];
+    manifestAdvertOnly?: boolean;
     viewerRole: ViewerRole;
     screenSource?: { id: string; kind: 'screen' | 'window'; name: string };
   }): Promise<void> {
@@ -559,6 +578,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
         seen: init.renditionsSeen ?? [],
         chosen: manifestUrl,
         blurred: init.manifestBlurred ?? false,
+        advertOnly: init.manifestAdvertOnly ?? false,
       },
       durationSeconds: null,
       codec: null,
@@ -596,6 +616,13 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
           this.interceptor.getNewest(target.siteHost) ?? this.interceptor.getNewest();
         return found !== null ? { url: found.url, host: found.host } : null;
       },
+      verifyLiveManifest: async (url) => {
+        const classification = await classifyPlaylist(this.view.getSession(), url);
+        if (classification !== null && !classification.live) {
+          logUrl('advert-rejected', url);
+        }
+        return classification?.live ?? false;
+      },
       getFreeDiskBytes: (dir) => freeDiskBytes(dir),
       onSidecarUpdate: (updated) => {
         this.activeSidecar = updated;
@@ -604,6 +631,15 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     this.session = session;
 
     session.on('marker', (marker: CaptureMarker) => {
+      // Dummy-video gate mid-record: the live feed flipped to the promo/ad
+      // VOD (model went offline) — tell the user instead of failing silently.
+      if (marker.type === 'advert-detected') {
+        this.deps.notifications.send({
+          level: 'info',
+          title: 'Stream ended',
+          message: `${sidecar.creator}: the live feed stopped being served (the site switched to its promo loop). Parts recorded so far were saved to the Library.`,
+        });
+      }
       // BUG 2 post-flight: surface black-frame flags immediately.
       if (marker.type === 'black-frames') {
         this.deps.notifications.send({
@@ -678,6 +714,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       screenSource: { id: picked.id, kind: picked.kind, name: picked.name },
       manifestBlurred: false,
       renditionsSeen: [],
+      manifestAdvertOnly: false,
     });
     return this.getStatus();
   }
