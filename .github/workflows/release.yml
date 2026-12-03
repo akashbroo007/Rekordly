@@ -112,7 +112,16 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
-          gh release create "$TAG" --title "$VER" --notes "Rekordly $VER — see the full changelog once assets finish uploading." || \
+          # ponytail: real release notes come from CHANGELOG.md (the matching
+          # "## <version>" section); fall back to a stub only if the section
+          # is missing so a changelog typo can never fail a release build.
+          if node scripts/extractReleaseNotes.mjs "$TAG" > release-notes.md 2>/dev/null; then
+            echo "release notes extracted from CHANGELOG.md for $VER"
+          else
+            echo "::warning::No CHANGELOG.md section for $VER — using a stub description. Add the section before tagging next time."
+            printf 'Rekordly %s — see the full changelog in the repository.\n' "$VER" > release-notes.md
+          fi
+          gh release create "$TAG" --title "$VER" --notes-file release-notes.md || \
             echo "Release for $TAG not created here (likely already exists) — electron-builder will handle it."
 
       - name: Package & publish to GitHub Releases

@@ -10,6 +10,7 @@ import {
   Notification as ElectronNotification,
   powerMonitor,
   powerSaveBlocker,
+  screen,
 } from 'electron';
 import {
   createDatabase,
@@ -68,7 +69,7 @@ import { registerMediaScheme, registerMediaProtocolHandler } from './media-proto
 
 // ponytail: privileged schemes must be registered before app ready.
 registerMediaScheme();
-import { loadWindowState, saveWindowState } from './state';
+import { isRectOnAnyDisplay, loadWindowState, saveWindowState } from './state';
 import { createMainWindow } from './window';
 import { TrayController } from './tray';
 
@@ -110,6 +111,18 @@ function focusMainWindow(): void {
     }
     if (!mainWindow.isVisible()) {
       mainWindow.show();
+    }
+    // ponytail (v1.1.2): a window restored from poisoned off-screen state
+    // exists but sits outside every monitor — show()/focus() alone leave it
+    // invisible ("running in the taskbar but won't open"). Pull it onto the
+    // primary display before focusing.
+    if (!isRectOnAnyDisplay(mainWindow.getBounds())) {
+      const workArea = screen.getPrimaryDisplay().workArea;
+      const [w = 1440, h = 900] = mainWindow.getSize();
+      mainWindow.setPosition(
+        workArea.x + Math.max(0, Math.round((workArea.width - w) / 2)),
+        workArea.y + Math.max(0, Math.round((workArea.height - h) / 2)),
+      );
     }
     mainWindow.focus();
     mainWindow.moveTop();
