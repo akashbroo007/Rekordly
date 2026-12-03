@@ -1,5 +1,5 @@
 
-import { existsSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -67,7 +67,6 @@ import { refreshCreatorAvatar } from './creator-avatars';
 import { initAppUpdater } from './updater';
 import { registerMediaScheme, registerMediaProtocolHandler } from './media-protocol';
 import { SessionCaptureService } from './session-capture';
-import { rungLabel } from './session-capture/ladder';
 import type { CaptureRungDto } from '@rekordly/shared/contracts';
 
 // ponytail: privileged schemes must be registered before app ready.
@@ -257,6 +256,21 @@ app.setName('Rekordly');
 // lock so the lock itself is per-profile.
 if (!app.isPackaged) {
   app.setPath('userData', join(app.getPath('appData'), 'Rekordly (dev)'));
+}
+
+// BUG 2a: gdigrab of a GPU-composited WebContentsView reads black. Shipping
+// software compositing keeps a real surface in the Windows DWM for the R6
+// grab; the settings toggle (gpu-mode.json, written from the Session Capture
+// page) adds the full --disable-gpu fallback for machines where compositing
+// off is not enough. Must run before app ready.
+try {
+  app.commandLine.appendSwitch('disable-gpu-compositing');
+  const gpuModeRaw = readFileSync(join(app.getPath('userData'), 'session-capture', 'gpu-mode.json'), 'utf8');
+  if ((JSON.parse(gpuModeRaw) as { mode?: string }).mode === 'gpu-off') {
+    app.commandLine.appendSwitch('disable-gpu');
+  }
+} catch {
+  /* missing mode file / pre-ready path — compositing switch already applied */
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -853,8 +867,11 @@ async function bootstrap(): Promise<void> {
     recordingRepo,
     ffmpeg,
     notifications,
-    onRungChanged: (rung: CaptureRungDto | null, recording) => {
-      tray.setCaptureStatus(rung, recording, rung !== null ? rungLabel(rung) : '');
+    onRungChanged: (rung: CaptureRungDto | null, recording, label) => {
+      // recording=false carries tray labels too (arm countdown, fallback
+      // reason, idle) — pass them through so the tray always shows the
+      // current state of the ladder.
+      tray.setCaptureStatus(rung, recording, label);
     },
   });
   sessionCapture.on('event', (event) => {

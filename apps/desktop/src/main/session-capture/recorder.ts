@@ -22,14 +22,12 @@ import {
  * already a re-encode of the source (a share IS a re-encode), and NVENC
  * CQP 18 keeps it visually 1:1.
  *
- * Segments are 30-minute wall-clock parts. Each part is a fragmented mp4
- * (`+frag_keyframe+empty_moov`) so a killed process leaves a playable,
- * recoverable file — boot-time orphan recovery finalizes these.
- * Mid-record 403/expiry restarts into the next part of the same session with
- * a gap marker in the sidecar. TODO(decision): "resume same file" is
- * implemented as same-session parts — fragmented mp4 cannot append across a
- * new init segment, and every container that can (mkv concat with parameter
- * changes) risks the `-c copy` guarantee the ladder is built on.
+ * Segments are 30-minute wall-clock parts. R1–R3 write `.mkv` — matroska
+ * absorbs discontinuities and crash truncation, so a killed process leaves a
+ * valid file up to its last cluster and finalize remuxes each part to mp4
+ * (+faststart) with no concat step. R5/R6 keep fragmented mp4. Mid-record
+ * 403/expiry restarts into the next part of the same session with a gap
+ * marker in the sidecar.
  */
 
 const ffmpeg = new ExternalBinary('ffmpeg');
@@ -75,6 +73,7 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
   private segmentTimer: NodeJS.Timeout | null = null;
   private diskTimer: NodeJS.Timeout | null = null;
   private activePartPath: string | null = null;
+  private loopbackAudio: string | null | undefined;
 
   constructor(private readonly options: CaptureSessionOptions) {
     super();
@@ -111,6 +110,11 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
     // (no intercepted manifest = nothing to `-c copy` from).
     const manifestRung = to !== 'R5' && to !== 'R6';
     if (manifestRung && this.options.startOptions.manifestUrl === undefined) return;
+    // Tokens rotate — a fresh surface always starts from a fresh URL.
+    if (manifestRung) {
+      const fresh = this.options.getFreshManifest(to);
+      if (fresh !== null) this.options.startOptions.manifestUrl = fresh.url;
+    }
     const from = this.currentRung;
     this.currentRung = to;
     this.options.startOptions.rung = to;
@@ -128,18 +132,24 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
     this.segmentTimer = null;
     this.diskTimer = null;
     await this.finishChildGracefully();
-    this.options.sidecar.markers.push({ type: markerForReason(reason), at: Date.now(), note: reason });
-    this.options.onSidecarUpdate(this.options.sidecar);
+    this.pushMarker({ type: markerForReason(reason), at: Date.now(), note: reason });
     this.emit('stopped', reason);
   }
 
   private partPath(index: number): string {
-    return join(this.options.partsDir, `part${index}.mp4`);
+    // MUXING: manifest rungs write .mkv (absorbs discontinuities and crash
+    // truncation; remuxed to mp4+faststart on finalize). Screen rungs keep
+    // fragmented mp4 (gdigrab output has no discontinuities to absorb).
+    const ext = this.currentRung === 'R5' || this.currentRung === 'R6' ? 'mp4' : 'mkv';
+    return join(this.options.partsDir, `part${index}.${ext}`);
   }
 
   private async launchPart(): Promise<void> {
     const opts = this.options.startOptions;
     const partPath = this.partPath(this.partIndex);
+    if (this.loopbackAudio === undefined && (this.currentRung === 'R5' || this.currentRung === 'R6')) {
+      this.loopbackAudio = await probeLoopbackAudioDevice();
+    }
     this.activePartPath = partPath;
     this.options.sidecar.rungHistory.push({
       rung: this.currentRung,
@@ -183,11 +193,26 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
     });
   }
 
+  /** BUG 2 post-flight: mean luma of an R6 part's first second. */
+  private async checkPartLuma(partPath: string): Promise<void> {
+    if (this.currentRung !== 'R6') return;
+    const yavg = await meanLuma(this.options.logger, partPath);
+    if (yavg !== null && yavg < 8) {
+      this.pushMarker({
+        type: 'black-frames',
+        at: Date.now(),
+        note: `part ${this.partIndex} mean luma ${yavg.toFixed(1)} < 8 — GPU-composited surface likely black`,
+      });
+      this.options.logger.warn({ partPath, yavg }, 'R6 part is black — suggest --disable-gpu in settings');
+    }
+  }
+
   private async onChildClosed(code: number): Promise<void> {
     if (this.activePartPath !== null) {
       this.emit('partFinished', this.partIndex, this.activePartPath);
       this.options.sidecar.parts.push({ file: this.activePartPath, rung: this.currentRung });
       this.options.onSidecarUpdate(this.options.sidecar);
+      void this.checkPartLuma(this.activePartPath).catch(() => undefined);
       this.activePartPath = null;
     }
     if (this.stopped || this.rotating) return;
@@ -218,17 +243,22 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
     }
   }
 
+  private pushMarker(marker: CaptureMarker): void {
+    this.options.sidecar.markers.push(marker);
+    this.options.onSidecarUpdate(this.options.sidecar);
+    this.emit('marker', marker);
+  }
+
   private async rotateSegment(reason: 'duration-cap' | 'rung-change', note?: string): Promise<void> {
     if (this.stopped || this.rotating) return;
     this.rotating = true;
     try {
       await this.finishChildGracefully();
-      this.options.sidecar.markers.push({
+      this.pushMarker({
         type: reason === 'rung-change' ? 'rung-change' : 'segment',
         at: Date.now(),
         note,
       });
-      this.options.onSidecarUpdate(this.options.sidecar);
       this.partIndex++;
       await this.launchPart();
     } finally {
@@ -273,7 +303,7 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
     });
   }
 
-  /** ffmpeg args for an intercepted HLS/DASH manifest — `-c copy`, no re-encode. */
+  /** ffmpeg args for an intercepted HLS/DASH manifest — `-c copy` into mkv. */
   private manifestArgs(opts: PartStartOptions, partPath: string): string[] {
     let headers = `User-Agent: ${browserUserAgent()}\r\nReferer: ${opts.pageUrl}\r\nOrigin: ${originOf(opts.pageUrl)}\r\n`;
     if (opts.cookies !== undefined && opts.cookies.length > 0) {
@@ -291,10 +321,8 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
       '-i', opts.manifestUrl ?? '',
       '-map', '0',
       '-c', 'copy',
-      '-bsf:a', 'aac_adtstoasc',
       ...metadataArgs(opts),
-      '-f', 'mp4',
-      '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+      '-f', 'matroska',
       '-y',
       partPath,
     ];
@@ -304,12 +332,24 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
   private screenArgs(opts: PartStartOptions, partPath: string): string[] {
     const input = opts.screenInput ?? { kind: 'screen' as const, name: 'desktop' };
     const inputArgs: string[] = ['-f', 'gdigrab', '-framerate', String(SCREEN_FPS), '-draw_mouse', '1'];
+    // BUG 2b: scope the grab to the view's physical-pixel rectangle — the
+    // taskbar and every other app stay out of R6 files.
+    if (input.crop !== undefined) {
+      inputArgs.push(
+        '-offset_x', String(input.crop.offsetX),
+        '-offset_y', String(input.crop.offsetY),
+        '-video_size', `${input.crop.width}x${input.crop.height}`,
+      );
+    }
     if (input.kind === 'window') {
       inputArgs.push('-i', `title=${input.name}`);
     } else {
       inputArgs.push('-i', 'desktop');
     }
-    const audioDevice = detectLoopbackAudioDevice();
+    // AUDIO: bundled loopback path — prefer the virtual-audio-capturer dshow
+    // device when present; when absent the UI documents the one-line driver
+    // install instead of silently producing video-only.
+    const audioDevice = this.loopbackAudio ?? null;
     const audioArgs =
       audioDevice !== null
         ? ['-f', 'dshow', '-i', `audio=${audioDevice}`, '-c:a', 'aac', '-b:a', '160k']
@@ -364,36 +404,50 @@ function metadataArgs(opts: PartStartOptions): string[] {
 }
 
 /**
- * Screen-capture audio on Windows needs a loopback device (dshow). Probed
- * once per process; absent on most machines — video-only then, recorded in
- * the sidecar. TODO(decision): Electron's getUserMedia desktop loopback is
- * the guaranteed-audio path but forces MediaRecorder (no NVENC); v1 keeps
- * NVENC and takes loopback audio only when the OS offers it.
+ * AUDIO: probed once per process (async — never block the main thread).
+ * Prefer `virtual-audio-capturer`; Stereo Mix only as a last resort.
  */
 let loopbackAudioDevice: string | null | undefined;
-function detectLoopbackAudioDevice(): string | null {
+export async function probeLoopbackAudioDevice(): Promise<string | null> {
   if (loopbackAudioDevice !== undefined) return loopbackAudioDevice;
   loopbackAudioDevice = null;
   try {
-    const binary = ffmpeg.resolve();
-    if (binary === null) return null;
-    const { execFileSync } = require('node:child_process') as typeof import('node:child_process');
-    const out = execFileSync(binary, ['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], {
-      encoding: 'utf8',
-      timeout: 10_000,
-    });
-    const combined = `${out}`;
-    // dshow device listing lands on stderr in some builds; execFileSync throws
-    // on non-zero exit, so fall back to a spawn-based probe next tick if empty.
-    const match = combined.match(/"(virtual-audio-capturer|.*Stereo Mix.*)"/i);
-    if (match !== null) loopbackAudioDevice = match[1]!;
-  } catch (err: unknown) {
-    // ffmpeg exits non-zero after listing; stderr carries the device list.
-    const stderr = err instanceof Error && 'stderr' in err ? String((err as { stderr?: unknown }).stderr) : '';
-    const match = stderr.match(/"(virtual-audio-capturer|.*Stereo Mix.*)"/i);
-    if (match !== null) loopbackAudioDevice = match[1]!;
+    const result = await ffmpeg.run(['-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy'], { timeoutMs: 10_000 });
+    // dshow listing exits non-zero and prints devices to stderr.
+    const combined = `${result.stderr}\n${result.stdout}`;
+    // Prefer virtual-audio-capturer explicitly; Stereo Mix is a last resort.
+    const vAC = combined.match(/"(virtual-audio-capturer)"/i);
+    const stereoMix = combined.match(/"([^"]*Stereo Mix[^"]*)"/i);
+    loopbackAudioDevice = vAC?.[1] ?? stereoMix?.[1] ?? null;
+  } catch {
+    /* no dshow / no ffmpeg — video-only, surfaced in the UI */
   }
   return loopbackAudioDevice;
+}
+
+/** BUG 2 post-flight: mean luma (0–255) of the first second of a part. */
+async function meanLuma(logger: Logger, file: string): Promise<number | null> {
+  try {
+    const result = await ffmpeg.run(
+      [
+        '-t', '1',
+        '-i', file,
+        '-vf', 'signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-',
+        '-f', 'null',
+        '-',
+      ],
+      { timeoutMs: 30_000 },
+    );
+    const values: number[] = [];
+    for (const match of result.stdout.matchAll(/lavfi\.signalstats\.YAVG=([\d.]+)/g)) {
+      values.push(Number(match[1]));
+    }
+    if (values.length === 0) return null;
+    return values.reduce((a, b) => a + b, 0) / values.length;
+  } catch (err) {
+    logger.debug({ err }, 'luma probe failed');
+    return null;
+  }
 }
 
 export function browserUserAgent(): string {

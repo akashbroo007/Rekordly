@@ -1,24 +1,34 @@
-import type { Session } from 'electron';
+import type { Session, WebContents } from 'electron';
 import type { Logger } from '@rekordly/shared';
-import { redactUrl } from './embedded-view';
+import { captureLog, isCaptureDebug, logUrl } from './capture-log';
+import { RenditionHarvester } from './renditions';
+import type { RenditionHarvest } from './renditions';
 
 /**
- * Manifest interception on the embedded view's partition.
+ * Manifest interception on the embedded view's partition — THREE sources,
+ * any one firing is sufficient:
  *
- * Watches every request for `.m3u8`/`.mpd` playlists (by URL pattern AND by
- * response content-type — many sites serve `/hls/xyz/playlist` with no
- * extension) and keeps the NEWEST full URL per host, query string included:
- * access tokens rotate, so "newest wins" is the only rule that survives a
- * player restart or a rung change. Nothing is ever cancelled — the browser
- * player must keep working; we only observe.
+ *  1. webRequest — `.m3u8`/`.mpd` URL matcher AND content-type matcher.
+ *     Chrome match patterns are scheme://host/path; wildcards belong in the
+ *     PATH, never the host (`*://*.m3u8*` is invalid and silently matches
+ *     nothing — the bug this file fixes).
+ *  2. `Network.responseReceived` via `webContents.debugger` — catches
+ *     playlists served with no `.m3u8` in the URL, keyed on MIME type.
+ *  3. a preload `PerformanceObserver` streaming resource entries over IPC.
  *
- * Tokens never reach filenames or logs (`redactUrl` strips the query).
+ * Keeps the NEWEST full URL per host (tokens rotate; newest wins) and hands
+ * every observed playlist to the rendition harvester. Nothing is cancelled —
+ * the browser player must keep working; we only observe.
  */
+
+/** Correct match patterns: wildcards in the path position only. */
+const MANIFEST_URL_FILTER = ['*://*/*.m3u8*', '*://*/*.mpd*'] as const;
+const ALL_URLS_FILTER = ['*://*/*'] as const;
 
 const URL_PATTERN =
   /\.m3u8(\?|$)|\.mpd(\?|$)|\.m3u(\?|$)|\/playlist(\?|$)|\/manifest(\?|$)|\/master(\?|$)/i;
 
-const MANIFEST_CONTENT_TYPES = new Set([
+const MANIFEST_CONTENT_TYPES = [
   'application/vnd.apple.mpegurl',
   'application/x-mpegurl',
   'application/dash+xml',
@@ -26,21 +36,23 @@ const MANIFEST_CONTENT_TYPES = new Set([
   'audio/x-mpegurl',
   'application/mpegurl',
   'vnd.apple.mpegurl',
-]);
+];
 
 export interface ObservedManifest {
   url: string;
-  /** Full URL host (tokens live in the query, which we never log). */
   host: string;
   at: number;
   contentType: string | null;
+  source: 'webrequest-url' | 'webrequest-content-type' | 'debugger' | 'perf-observer';
 }
 
 export class ManifestInterceptor {
   private attached = false;
-  /** Newest manifest per host. */
   private readonly newestByHost = new Map<string, ObservedManifest>();
   private newest: ObservedManifest | null = null;
+  private readonly harvesters = new Map<string, RenditionHarvester>();
+  private readonly harvests = new Map<string, RenditionHarvest | null>();
+  private readonly debuggedTargets = new WeakSet<WebContents>();
 
   constructor(
     private readonly session: Session,
@@ -50,52 +62,149 @@ export class ManifestInterceptor {
   attach(): void {
     if (this.attached) return;
     this.attached = true;
-    const filter = { urls: ['*://*/*'] };
 
-    this.session.webRequest.onHeadersReceived(filter, (details, callback) => {
-      const type = (details.responseHeaders?.['content-type'] ?? details.responseHeaders?.['Content-Type'] ?? [undefined])[0];
-      if (typeof type === 'string' && MANIFEST_CONTENT_TYPES.has(type.split(';')[0]!.trim().toLowerCase())) {
-        this.record(details.url, type);
+    // 1a. URL matcher — corrected patterns (wildcards in the path only).
+    this.session.webRequest.onCompleted({ urls: [...MANIFEST_URL_FILTER] }, (details) => {
+      if (details.url.match(URL_PATTERN) || details.url.match(/\.m3u8|\.mpd/i)) {
+        this.record(details.url, null, 'webrequest-url');
+      }
+    });
+
+    // 1b. content-type matcher — same corrected filter set.
+    this.session.webRequest.onHeadersReceived({ urls: [...MANIFEST_URL_FILTER] }, (details, callback) => {
+      const headerList = details.responseHeaders ?? {};
+      const type =
+        headerList['content-type']?.[0] ?? headerList['Content-Type']?.[0] ?? undefined;
+      if (typeof type === 'string' && MANIFEST_CONTENT_TYPES.includes(type.split(';')[0]!.trim().toLowerCase())) {
+        this.record(details.url, type, 'webrequest-content-type');
       }
       callback({}); // never interfere — the player must keep playing
     });
 
-    // URL-pattern pass: catches playlists served with wrong/missing content types.
-    this.session.webRequest.onCompleted(filter, (details) => {
-      if (details.url.match(URL_PATTERN)) {
-        this.record(details.url, null);
+    // Startup assertion: a no-op onBeforeRequest that proves the partition is
+    // observable. With CAPTURE_DEBUG=1 it logs EVERY request URL so a dead
+    // filter is visible in capture.log instead of silent.
+    this.session.webRequest.onBeforeRequest({ urls: [...ALL_URLS_FILTER] }, (details, callback) => {
+      if (isCaptureDebug) {
+        logUrl('request', details.url);
       }
+      callback({}); // pure observation — nothing is ever blocked
     });
 
-    this.logger.info('manifest interceptor attached');
+    captureLog(`interceptor attached (filters=${MANIFEST_URL_FILTER.join(' ')}, debug=${String(isCaptureDebug)})`);
+    this.logger.info({ filters: MANIFEST_URL_FILTER }, 'manifest interceptor attached');
   }
 
-  private record(url: string, contentType: string | null): void {
+  /** 2. debugger source — Network.responseReceived by MIME type. */
+  observeWebContents(wc: WebContents): void {
+    if (this.debuggedTargets.has(wc)) return;
+    this.debuggedTargets.add(wc);
+    try {
+      wc.debugger.attach('1.3');
+    } catch (err) {
+      this.logger.debug({ err }, 'debugger already attached');
+    }
+    try {
+      void wc.debugger.sendCommand('Network.enable');
+    } catch (err) {
+      this.logger.warn({ err }, 'Network.enable failed');
+    }
+    wc.debugger.on('message', (_event, method, params) => {
+      if (method !== 'Network.responseReceived') return;
+      const response = (params as { response?: { url?: string; mimeType?: string } } | undefined)?.response;
+      if (response === undefined || response.url === undefined) return;
+      const mime = (response.mimeType ?? '').toLowerCase();
+      if (MANIFEST_CONTENT_TYPES.some((t) => mime.includes(t.split('/')[1] ?? '\u0000')) || mime.includes('mpegurl') || mime.includes('dash')) {
+        this.record(response.url, response.mimeType ?? null, 'debugger');
+      }
+    });
+    wc.debugger.on('detach', (_event, reason) => {
+      this.logger.warn({ reason }, 'debugger detached — re-attaching on next navigation');
+      this.debuggedTargets.delete(wc);
+    });
+  }
+
+  /** 3. preload PerformanceObserver entries arrive here. */
+  recordFromPerfObserver(urls: string[]): void {
+    for (const url of urls) {
+      if (url.match(/\.m3u8|\.mpd/i)) {
+        this.record(url, null, 'perf-observer');
+      }
+    }
+  }
+
+  /** Central recording point: newest-wins + capture.log + rendition harvest. */
+  record(url: string, contentType: string | null, source: ObservedManifest['source']): void {
     let host: string;
     try {
       host = new URL(url).host;
     } catch {
       return;
     }
-    const observed: ObservedManifest = { url, host, at: Date.now(), contentType };
+    const observed: ObservedManifest = { url, host, at: Date.now(), contentType, source };
     this.newestByHost.set(host, observed);
     this.newest = observed;
-    this.logger.debug({ host, contentType, url: redactUrl(url) }, 'manifest observed');
+    logUrl(`manifest ${source}`, url);
+    this.logger.debug({ host, source, contentType, url: redactUrl(url) }, 'manifest observed');
+
+    // BUG 3: harvest renditions from every intercepted playlist.
+    let harvester = this.harvesters.get(host);
+    if (harvester === undefined) {
+      harvester = new RenditionHarvester(this.session, this.logger);
+      this.harvesters.set(host, harvester);
+    }
+    const harvesterRef = harvester;
+    void harvesterRef
+      .process(url)
+      .then((harvest: RenditionHarvest | null) => {
+        this.harvests.set(host, harvest);
+        if (harvest !== null && harvest.chosenUrl !== null) {
+          logUrl('harvest', harvest.chosenUrl);
+        }
+      })
+      .catch((err) => this.logger.debug({ err }, 'rendition harvest failed'));
   }
 
-  /** Newest manifest, optionally filtered to one host. */
-  getNewest(host?: string): ObservedManifest | null {
-    if (host === undefined) return this.newest;
-    return this.newestByHost.get(host) ?? null;
+  forget(): void {
+    this.newestByHost.clear();
+    this.newest = null;
+    this.harvests.clear();
   }
 
-  /** Newest manifest that arrived after `sinceMs`. */
-  getNewestSince(sinceMs: number, host?: string): ObservedManifest | null {
-    const found = this.getNewest(host);
+  private pick(host?: string): { url: string; host: string; at: number; blurred: boolean; seen: string[] } | null {
+    const raw: ObservedManifest | null =
+      host !== undefined ? (this.newestByHost.get(host) ?? null) : this.newest;
+    const harvest: RenditionHarvest | null =
+      host !== undefined
+        ? (this.harvests.get(host) ?? null)
+        : ([...this.harvests.values()].find((h) => h !== null) ?? null);
+    if (harvest !== null && harvest.chosenUrl !== null) {
+      return {
+        url: harvest.chosenUrl,
+        host: host ?? raw?.host ?? '',
+        at: harvest.at,
+        blurred: harvest.blurred,
+        seen: harvest.seen,
+      };
+    }
+    if (raw !== null && raw !== undefined) {
+      return { url: raw.url, host: raw.host, at: raw.at, blurred: false, seen: [] };
+    }
+    return null;
+  }
+
+  /** Newest (harvest-preferred) manifest for a host, or across all hosts. */
+  getNewest(host?: string): { url: string; host: string; blurred: boolean; seen: string[] } | null {
+    const found = this.pick(host);
+    return found;
+  }
+
+  /** Newest manifest that arrived (or was harvested) after `sinceMs`. */
+  getNewestSince(sinceMs: number, host?: string): { url: string; host: string; blurred: boolean; seen: string[] } | null {
+    const found = this.pick(host);
     return found !== null && found.at >= sinceMs ? found : null;
   }
 
-  /** All hosts that produced a manifest within the last `maxAgeMs`. */
   activeHosts(maxAgeMs: number): string[] {
     const cutoff = Date.now() - maxAgeMs;
     const hosts: string[] = [];
@@ -104,9 +213,13 @@ export class ManifestInterceptor {
     }
     return hosts;
   }
+}
 
-  forget(): void {
-    this.newestByHost.clear();
-    this.newest = null;
+function redactUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return '<unparseable url>';
   }
 }

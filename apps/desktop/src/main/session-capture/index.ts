@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { desktopCapturer, globalShortcut, ipcMain, type BrowserWindow } from 'electron';
+import { desktopCapturer, globalShortcut, ipcMain, screen, type BrowserWindow } from 'electron';
 import { IPC_CHANNELS } from '@rekordly/shared';
 import type { Logger } from '@rekordly/shared';
 import type {
@@ -16,13 +16,15 @@ import type { FfmpegService, NotificationService } from '@rekordly/core';
 import { EmbeddedViewManager } from './embedded-view';
 import { ManifestInterceptor } from './manifest-interceptor';
 import { classifyRoomState, rungForState, rungLabel } from './ladder';
-import { CaptureSession, freeDiskBytes } from './recorder';
+import { CaptureSession, freeDiskBytes, probeLoopbackAudioDevice } from './recorder';
 import { TargetStore } from './target-store';
 import { ConsentStore, consentScriptFor } from './consent';
 import { Watcher } from './watcher';
 import { finalizeSession, recoverOrphanedSessions } from './finalize';
 import { sanitizeName } from './sidecar';
+import { initCaptureLog } from './capture-log';
 import type {
+  CaptureMarker,
   CaptureSidecar,
   CaptureTarget,
   PartStartOptions,
@@ -85,7 +87,13 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
 
   constructor(private readonly deps: SessionCaptureDeps) {
     super();
-    this.view = new EmbeddedViewManager({ logger: deps.logger, getWindow: deps.getWindow });
+    initCaptureLog(join(deps.userDataDir, 'logs'));
+    this.view = new EmbeddedViewManager({
+      logger: deps.logger,
+      getWindow: deps.getWindow,
+      // BUG 1 source 2: the debugger observes every view this manager creates.
+      onWebContents: (wc) => this.interceptor.observeWebContents(wc),
+    });
     this.interceptor = new ManifestInterceptor(this.view.getSession(), deps.logger);
     this.interceptor.attach();
     this.targets = new TargetStore(deps.userDataDir, deps.logger);
@@ -145,13 +153,27 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       }
     }
 
-    // Orphan recovery: a killed process leaves playable fragmented .part files.
+    // Orphan recovery: a killed process leaves valid truncated .mkv/.mp4 parts.
     const sessionsRoot = this.sessionsRoot();
     void recoverOrphanedSessions(
       { logger: this.deps.logger, recordingRepo: this.deps.recordingRepo, ffmpeg: this.deps.ffmpeg },
       sessionsRoot,
     ).catch((err) => this.deps.logger.warn({ err }, 'session capture orphan recovery failed'));
+
+    // AUDIO: one async probe per process — status carries the answer so the
+    // UI can document the loopback driver instead of recording silently mute.
+    void probeLoopbackAudioDevice()
+      .then((device) => {
+        this.screenAudio = device !== null ? 'available' : 'missing';
+      })
+      .catch(() => {
+        this.screenAudio = 'missing';
+      });
+
+    // BUG 2: surface black-frame flags from any session's post-flight check.
   }
+
+  private screenAudio: 'available' | 'missing' | 'unknown' = 'unknown';
 
   /** Per-target room-state from watcher probes (also read by arming). */
   private readonly runtimeState = new Map<string, { state: RoomState; offlineSince: number | null; checkedAt: number }>();
@@ -205,9 +227,42 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
         }
       }
     });
+    // BUG 1 source 3: the embedded view's preload streams resource entries.
+    ipcMain.on('session-capture:perf-manifests', (_e, urls: unknown) => {
+      if (Array.isArray(urls)) {
+        this.interceptor.recordFromPerfObserver(urls.filter((u): u is string => typeof u === 'string'));
+      }
+    });
+
+    // BUG 2a: --disable-gpu fallback setting (takes effect after restart).
+    ipcMain.handle(ch.sessionCaptureGetGpuMode, () => this.readGpuMode());
+    ipcMain.handle(ch.sessionCaptureSetGpuMode, (_e, mode: unknown) => {
+      if (mode !== 'default' && mode !== 'gpu-off') throw new Error('Invalid GPU mode');
+      try {
+        mkdirSync(join(this.deps.userDataDir, 'session-capture'), { recursive: true });
+        writeFileSync(
+          join(this.deps.userDataDir, 'session-capture', 'gpu-mode.json'),
+          JSON.stringify({ mode }),
+          'utf8',
+        );
+      } catch (err) {
+        this.deps.logger.warn({ err }, 'gpu-mode save failed');
+      }
+    });
+
     ipcMain.on(ch.sessionCaptureEvent, () => {
       /* renderer never sends on the event channel — main pushes only */
     });
+  }
+
+  private readGpuMode(): 'default' | 'gpu-off' {
+    try {
+      const raw = readFileSync(join(this.deps.userDataDir, 'session-capture', 'gpu-mode.json'), 'utf8');
+      const parsed = JSON.parse(raw) as { mode?: string };
+      return parsed.mode === 'gpu-off' ? 'gpu-off' : 'default';
+    } catch {
+      return 'default';
+    }
   }
 
   // --- Targets ------------------------------------------------------------
@@ -261,6 +316,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       elapsedSeconds: recording ? this.session?.elapsedSeconds ?? 0 : 0,
       partIndex: recording ? (this.activeSidecar?.parts.length ?? 0) : 0,
       outputPath: this.activePartsDir,
+      screenAudio: this.screenAudio,
       pendingConsent:
         this.pendingConsents.size > 0
           ? (() => {
@@ -279,6 +335,30 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
 
   private isTargetRecording(id: string): boolean {
     return this.session !== null && this.activeTargetId === id;
+  }
+
+  /**
+   * BUG 2b: physical-pixel rectangle of the attached view, scaled by the
+   * window display's scale factor, for gdigrab `-offset_x/-offset_y/
+   * -video_size`. R6 files must not contain the taskbar — the crop is the
+   * view's own bounds, nothing else.
+   */
+  private viewCrop(): { offsetX: number; offsetY: number; width: number; height: number } | undefined {
+    const win = this.deps.getWindow();
+    const bounds = this.view.getViewBounds();
+    if (win === null || win.isDestroyed() || bounds === null) return undefined;
+    // The view must be on screen for gdigrab to see a live surface.
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    const display = screen.getDisplayMatching(win.getBounds());
+    const sf = display.scaleFactor;
+    const content = win.getContentBounds();
+    return {
+      offsetX: Math.max(0, Math.round((content.x + bounds.x) * sf)),
+      offsetY: Math.max(0, Math.round((content.y + bounds.y) * sf)),
+      width: Math.max(1, Math.round(bounds.width * sf)),
+      height: Math.max(1, Math.round(bounds.height * sf)),
+    };
   }
 
   /** Fresh state probe used at arm time (the watcher may not have seen the room yet). */
@@ -373,33 +453,71 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     const sinceArm = Date.now();
     await this.view.loadRoom(target.roomUrl, false);
 
-    // Probe window: wait for the player's manifests.
-    let manifest: { url: string; host: string } | null = null;
+    // Probe window with a live arm countdown in the tray. GATE: a recording
+    // may NOT start on R6 while a manifest is being served — the fallback is
+    // allowed only when the whole window passed with zero intercepted
+    // playlists (same host first, then any host, because playlists often
+    // ride a CDN host that differs from the site).
+    let manifest: { url: string; host: string; blurred: boolean; seen: string[] } | null = null;
     const deadline = Date.now() + ARM_PROBE_MS;
-    while (Date.now() < deadline) {
-      const found = this.interceptor.getNewestSince(sinceArm, target.siteHost);
-      if (found !== null) {
-        manifest = { url: found.url, host: found.host };
-        break;
+    let countdownTimer: NodeJS.Timeout | null = null;
+    try {
+      countdownTimer = setInterval(() => {
+        const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        this.deps.onRungChanged(null, false, `Arming ${target.displayName} — probing R1–R3 (${remaining}s)`);
+      }, 2000);
+      this.deps.onRungChanged(null, false, `Arming ${target.displayName} — probing R1–R3 (${Math.ceil(ARM_PROBE_MS / 1000)}s)`);
+      while (Date.now() < deadline) {
+        const found =
+          this.interceptor.getNewestSince(sinceArm, target.siteHost) ??
+          (deadline - Date.now() < ARM_PROBE_MS / 2 ? this.interceptor.getNewestSince(sinceArm) : null);
+        if (found !== null) {
+          manifest = found;
+          break;
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 500);
+          timer.unref?.();
+        });
       }
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 500);
-        timer.unref?.();
-      });
+    } finally {
+      if (countdownTimer !== null) clearInterval(countdownTimer);
     }
 
     // Fresh read after the room has been loading during the probe window.
     const state = (await this.probeRoomState(target)) !== 'unknown'
       ? this.runtimeState.get(target.id)!.state
       : provisionalState;
-    const rung: Rung = manifest !== null ? (rungForState(state) ?? 'R1') : 'R6';
+
+    // GATE: never take R6 while a manifest is being served.
+    if (manifest === null) {
+      const lateManifest =
+        this.interceptor.getNewestSince(sinceArm, target.siteHost) ?? this.interceptor.getNewestSince(sinceArm);
+      if (lateManifest !== null) {
+        manifest = lateManifest;
+        this.deps.onRungChanged(null, false, 'Manifest arrived during fallback — staying on the ladder');
+      }
+    }
 
     if (manifest === null) {
-      // R6 fallback — the view must be visible for desktopCapturer.
+      const reason = 'No manifest from R1–R3 — falling back to view capture (R6)';
+      this.deps.logger.warn({ creator: target.displayName }, reason);
+      this.deps.onRungChanged(null, false, reason);
+      // R6 fallback — the view must be visible for gdigrab.
       this.view.attach();
     }
 
-    await this.launchSession({ target, rung, manifestUrl: manifest?.url ?? null, manifestHost: manifest?.host ?? null, viewerRole });
+    const rung: Rung = manifest !== null ? (rungForState(state) ?? 'R1') : 'R6';
+
+    await this.launchSession({
+      target,
+      rung,
+      manifestUrl: manifest?.url ?? null,
+      manifestHost: manifest?.host ?? null,
+      manifestBlurred: manifest?.blurred ?? false,
+      renditionsSeen: manifest?.seen ?? [],
+      viewerRole,
+    });
     return this.getStatus();
   }
 
@@ -408,6 +526,8 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     rung: Rung;
     manifestUrl: string | null;
     manifestHost: string | null;
+    manifestBlurred?: boolean;
+    renditionsSeen?: string[];
     viewerRole: ViewerRole;
     screenSource?: { id: string; kind: 'screen' | 'window'; name: string };
   }): Promise<void> {
@@ -435,6 +555,11 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       rungHistory: [{ rung, at: Date.now() }],
       rung,
       manifestHost,
+      renditions: {
+        seen: init.renditionsSeen ?? [],
+        chosen: manifestUrl,
+        blurred: init.manifestBlurred ?? false,
+      },
       durationSeconds: null,
       codec: null,
       parts: [],
@@ -453,12 +578,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       screenInput: init.screenSource
         ? { kind: init.screenSource.kind, name: init.screenSource.name }
         : rung === 'R6'
-          ? // TODO(decision): gdigrab can only target windows by exact title
-            // and the app's frameless window title is a blank space — v1 R6
-            // captures the primary display while the room view is attached
-            // fullscreen (visually correct: chrome, loop, watermark, all of
-            // it — technically the worst, as the ladder expects).
-            { kind: 'screen', name: 'desktop' }
+          ? { kind: 'screen', name: 'desktop', crop: this.viewCrop() }
           : undefined,
       cookies,
       partIndex: 1,
@@ -472,7 +592,8 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       startOptions,
       getFreshManifest: (currentRung) => {
         if (currentRung === 'R5' || currentRung === 'R6') return null;
-        const found = this.interceptor.getNewest(target.siteHost);
+        const found =
+          this.interceptor.getNewest(target.siteHost) ?? this.interceptor.getNewest();
         return found !== null ? { url: found.url, host: found.host } : null;
       },
       getFreeDiskBytes: (dir) => freeDiskBytes(dir),
@@ -481,6 +602,18 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       },
     });
     this.session = session;
+
+    session.on('marker', (marker: CaptureMarker) => {
+      // BUG 2 post-flight: surface black-frame flags immediately.
+      if (marker.type === 'black-frames') {
+        this.deps.notifications.send({
+          level: 'warn',
+          title: 'Black capture detected',
+          message: 'The view capture (R6) is coming out black. Enable "Force GPU off" on the Session Capture page and restart — details in the sidecar.',
+        });
+        this.emitEvent('failed', { message: 'black-frames detected in R6 output' });
+      }
+    });
 
     session.on('rungChanged', (from, to) => {
       this.deps.logger.info({ from, to }, 'session capture rung changed');
@@ -543,6 +676,8 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       manifestHost: null,
       viewerRole: 'cowatch',
       screenSource: { id: picked.id, kind: picked.kind, name: picked.name },
+      manifestBlurred: false,
+      renditionsSeen: [],
     });
     return this.getStatus();
   }

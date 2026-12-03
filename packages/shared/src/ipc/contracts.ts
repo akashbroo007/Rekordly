@@ -232,6 +232,8 @@ export const IPC_CHANNELS = {
   sessionCaptureStartShare: 'session-capture:start-share',
   sessionCaptureListScreenSources: 'session-capture:list-screen-sources',
   sessionCaptureConsentSet: 'session-capture:consent-set',
+  sessionCaptureGetGpuMode: 'session-capture:get-gpu-mode',
+  sessionCaptureSetGpuMode: 'session-capture:set-gpu-mode',
   sessionCaptureEvent: 'session-capture:event',
 
   // --- Storage (Phase 9) ---
@@ -1063,6 +1065,8 @@ export interface CaptureStatusDto {
   elapsedSeconds: number;
   partIndex: number;
   outputPath: string | null;
+  /** Bundled loopback audio availability for R5/R6 ('missing' → UI documents the driver). */
+  screenAudio: 'available' | 'missing' | 'unknown';
   /** Consent request awaiting an answer in the renderer (null = none). */
   pendingConsent: { requestId: string; targetId: string; displayName: string; script: string; share: boolean } | null;
 }
@@ -1703,6 +1707,9 @@ export interface DesktopApi {
     listScreenSources(): Promise<ScreenSourceDto[]>;
     /** Persists a consent answer made outside the prompt flow. */
     setConsent(targetId: string, decision: ConsentDecisionDto): Promise<void>;
+    /** R6 black-frames fallback — full GPU off, applied after restart. */
+    getGpuMode(): Promise<'default' | 'gpu-off'>;
+    setGpuMode(mode: 'default' | 'gpu-off'): Promise<void>;
     onEvent(callback: (event: SessionCaptureEventDto) => void): () => void;
   };
   updates: {

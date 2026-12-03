@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { CircleStop, MonitorPlay, Plus, Radio, Share2, Trash2 } from 'lucide-react';
+import { CircleStop, Info, MonitorPlay, Plus, Radio, Share2, Trash2 } from 'lucide-react';
 import { Badge, Button, Card, Dialog, DialogContent, EmptyState, Input, PageContainer, SectionHeader } from '@rekordly/ui';
 import type { CaptureStatusDto, ConsentDecisionDto, SessionCaptureEventDto } from '@rekordly/shared/contracts';
 
@@ -119,6 +119,16 @@ export function SessionCapturePage(): React.JSX.Element {
   const recording = (status?.recording ?? false) || startCapture.isPending;
   const pendingConsent = status?.pendingConsent ?? null;
 
+  // R6 black-frames fallback setting (applies after restart).
+  const gpuModeQuery = useQuery({
+    queryKey: ['session-capture-gpu-mode'],
+    queryFn: () => window.desktop.sessionCapture.getGpuMode(),
+  });
+  const setGpuMode = useMutation({
+    mutationFn: (mode: 'default' | 'gpu-off') => window.desktop.sessionCapture.setGpuMode(mode),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['session-capture-gpu-mode'] }),
+  });
+
   return (
     <PageContainer>
       <SectionHeader
@@ -167,6 +177,40 @@ export function SessionCapturePage(): React.JSX.Element {
           <span className="min-w-0 flex-1 truncate text-xs text-foreground-muted">{lastEvent.message}</span>
         )}
         <span className="ml-auto text-xs text-foreground-muted">Ctrl+Alt+R toggles capture from anywhere</span>
+      </Card>
+
+      {/* AUDIO: document the bundled loopback path instead of recording silently mute */}
+      {status?.screenAudio === 'missing' && (
+        <Card className="flex items-start gap-3 border-warning/30 bg-warning/5">
+          <Info size={16} className="mt-0.5 shrink-0 text-warning" />
+          <p className="text-xs leading-relaxed text-foreground-secondary">
+            Screen-share and view captures (R5/R6) currently have no audio source. For one-line audio, install the free
+            loopback driver and restart the app:{' '}
+            <button
+              type="button"
+              className="underline underline-offset-2 text-info hover:text-info/80"
+              onClick={() => void window.desktop.app.openUrl('https://sourceforge.net/projects/screen-capturer-recorder/')}
+            >
+              virtual-audio-capturer (Screen Capturer Recorder)
+            </button>
+            . Video-only recording stays available without it.
+          </p>
+        </Card>
+      )}
+
+      {/* BUG 2a: GPU fallback for black R6 output */}
+      <Card className="flex flex-wrap items-center gap-3">
+        <label className="flex cursor-pointer items-center gap-2 text-xs text-foreground-secondary">
+          <input
+            type="checkbox"
+            checked={gpuModeQuery.data === 'gpu-off'}
+            onChange={(e) => setGpuMode.mutate(e.target.checked ? 'gpu-off' : 'default')}
+          />
+          Force GPU off (--disable-gpu)
+        </label>
+        <span className="text-xs text-foreground-muted">
+          Fixes black view captures on some GPU setups — applies after restarting Rekordly.
+        </span>
       </Card>
 
       {/* Consent prompt */}

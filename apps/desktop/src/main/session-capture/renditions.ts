@@ -1,0 +1,229 @@
+import type { Session } from 'electron';
+import type { Logger } from '@rekordly/shared';
+
+/**
+ * Rendition harvesting (BUG 3).
+ *
+ * On every intercepted playlist body:
+ *  1. parse `#EXT-X-RENDITION-REPORT:URI=…`
+ *  2. probe each candidate and rank: highest resolution with no `_blurred`,
+ *     then highest `_blurred`, then bare `<id>.m3u8` substitution
+ *  3. copy the best that returns 200
+ *  4. the report URI is used VERBATIM — it deliberately omits
+ *     `*HLS*msn`/`_HLS_part` continuation params
+ *  5. when the query is lost, recover `pkey` from
+ *     `#EXT-X-MOUFLON:PSCH:v2:<pkey>` and re-attach it
+ */
+
+export interface RenditionCandidate {
+  url: string;
+  /** Height in pixels when the URI/RESOLUTION carries it (1080 from 1920x1080 or 1080p). */
+  resolution: number | null;
+  blurred: boolean;
+  source: 'report' | 'stream-inf' | 'substitution' | 'playlist';
+}
+
+export interface RenditionHarvest {
+  /** Best probed URL (verbatim), or null when nothing returned 200. */
+  chosenUrl: string | null;
+  chosenBlurred: boolean;
+  chosenResolution: number | null;
+  seen: string[];
+  /** True when the chosen URI contains `_blurred`. */
+  blurred: boolean;
+  at: number;
+}
+
+const PROBE_TIMEOUT_MS = 3_000;
+const RESOLUTION_LADDER = [2160, 1440, 1080, 720, 480, 360, 240] as const;
+const PROCESS_TTL_MS = 5_000;
+
+export class RenditionHarvester {
+  private inflight = new Map<string, Promise<RenditionHarvest | null>>();
+  private recent = new Map<string, { at: number; result: RenditionHarvest | null }>();
+
+  constructor(
+    private readonly session: Session,
+    private readonly logger: Logger,
+  ) {}
+
+  /** Parses + probes one playlist URL. Deduped per URL within the TTL. */
+  process(url: string): Promise<RenditionHarvest | null> {
+    const cached = this.recent.get(url);
+    if (cached !== undefined && Date.now() - cached.at < PROCESS_TTL_MS) {
+      return Promise.resolve(cached.result);
+    }
+    const running = this.inflight.get(url);
+    if (running !== undefined) return running;
+
+    const promise = this.harvest(url)
+      .then((result) => {
+        this.recent.set(url, { at: Date.now(), result });
+        return result;
+      })
+      .finally(() => {
+        this.inflight.delete(url);
+      });
+    this.inflight.set(url, promise);
+    return promise;
+  }
+
+  private async harvest(url: string): Promise<RenditionHarvest | null> {
+    const body = await fetchPlaylist(this.session, url);
+    if (body === null) return null;
+
+    const seen: string[] = [];
+    const candidates: RenditionCandidate[] = [];
+
+    // 1. RENDITION-REPORT URIs — used VERBATIM (they omit *HLS*msn/_HLS_part).
+    for (const match of body.matchAll(/#EXT-X-RENDITION-REPORT[^\n]*URI="([^"]+)"/g)) {
+      const abs = absolutize(url, match[1]!);
+      if (abs === null) continue;
+      seen.push(abs);
+      candidates.push({
+        url: abs,
+        resolution: resolutionFromUri(abs),
+        blurred: abs.includes('_blurred'),
+        source: 'report',
+      });
+    }
+
+    // STREAM-INF blocks (some masters carry resolutions the reports don't).
+    for (const match of body.matchAll(/#EXT-X-STREAM-INF[^\n]*\n([^\n#][^\n]*)/g)) {
+      const abs = absolutize(url, match[1]!.trim());
+      if (abs === null) continue;
+      seen.push(abs);
+      const resMatch = match[0]!.match(/RESOLUTION=(\d+)x(\d+)/);
+      candidates.push({
+        url: abs,
+        resolution: resMatch !== null ? Number(resMatch[2]) : resolutionFromUri(abs),
+        blurred: abs.includes('_blurred'),
+        source: 'stream-inf',
+      });
+    }
+
+    // 3b. bare `<id>.m3u8` substitution up the ladder from the current URL.
+    const currentRes = resolutionFromUri(url);
+    if (currentRes !== null) {
+      for (const height of RESOLUTION_LADDER) {
+        if (height === currentRes) continue;
+        const substituted = url.replace(/(\d{3,4})p/, `${height}p`);
+        if (substituted !== url) {
+          seen.push(substituted);
+          candidates.push({ url: substituted, resolution: height, blurred: substituted.includes('_blurred'), source: 'substitution' });
+        }
+      }
+    }
+
+    // 2. rank: highest non-blurred, then highest blurred. Probes settle ties.
+    const ranked = candidates.sort((a, b) => {
+      if (a.blurred !== b.blurred) return a.blurred ? 1 : -1;
+      const ra = a.resolution ?? 0;
+      const rb = b.resolution ?? 0;
+      return rb - ra;
+    });
+
+    // 3. copy the best that returns 200.
+    let chosenUrl: string | null = null;
+    let chosen: RenditionCandidate | null = null;
+    for (const candidate of ranked) {
+      const ok = await probePlaylist(this.session, candidate.url);
+      if (ok) {
+        chosen = candidate;
+        chosenUrl = candidate.url;
+        break;
+      }
+    }
+
+    // 5. pkey recovery when the query is lost.
+    const pkey = extractPkey(body);
+    if (pkey !== null) {
+      if (chosenUrl !== null && !hasQuery(chosenUrl)) {
+        chosenUrl = appendPkey(chosenUrl, pkey);
+      } else if (chosenUrl === null && !hasQuery(url)) {
+        chosenUrl = appendPkey(url, pkey);
+      }
+    }
+
+    const harvest: RenditionHarvest = {
+      chosenUrl: chosenUrl ?? url,
+      chosenBlurred: chosen?.blurred ?? false,
+      chosenResolution: chosen?.resolution ?? currentRes,
+      seen,
+      blurred: chosenUrl !== null && chosenUrl.includes('_blurred'),
+      at: Date.now(),
+    };
+    this.logger.debug(
+      { candidates: ranked.length, chosenResolution: harvest.chosenResolution, blurred: harvest.blurred },
+      'rendition harvest complete',
+    );
+    return harvest;
+  }
+}
+
+/** GET a playlist body through the partition (cookies ride along). */
+async function fetchPlaylist(session: Session, url: string): Promise<string | null> {
+  try {
+    // ses.fetch runs on the partition's own cookie jar and network stack.
+    const response = await session.fetch(url, {
+      headers: { 'User-Agent': browserUserAgent() },
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    if (response.status !== 200) return null;
+    const text = await response.text();
+    return text.startsWith('#EXTM3U') ? text : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Light liveness check: a playlist URL that answers 200. */
+async function probePlaylist(session: Session, url: string): Promise<boolean> {
+  try {
+    const response = await session.fetch(url, {
+      headers: { 'User-Agent': browserUserAgent() },
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    return response.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+export function extractPkey(playlistBody: string): string | null {
+  // #EXT-X-MOUFLON:PSCH:v2:<pkey>
+  const match = playlistBody.match(/#EXT-X-MOUFLON:PSCH:v2:([A-Za-z0-9+/=]+)/);
+  return match !== null ? match[1]! : null;
+}
+
+function absolutize(base: string, uri: string): string | null {
+  try {
+    return new URL(uri, base).toString();
+  } catch {
+    return null;
+  }
+}
+
+function resolutionFromUri(uri: string): number | null {
+  const p = uri.match(/(\d{3,4})p/);
+  if (p !== null) return Number(p[1]);
+  const r = uri.match(/(\d+)x(\d+)/);
+  return r !== null ? Number(r[2]) : null;
+}
+
+function hasQuery(url: string): boolean {
+  try {
+    return new URL(url).search !== '';
+  } catch {
+    return false;
+  }
+}
+
+function appendPkey(url: string, pkey: string): string {
+  return `${url}${url.includes('?') ? '&' : '?'}pkey=${pkey}`;
+}
+
+export function browserUserAgent(): string {
+  const chromeMajor = process.versions.chrome?.split('.')[0] ?? '126';
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
+}

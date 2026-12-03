@@ -66,9 +66,13 @@ export class TrayController {
   private captureMenuItems(): Electron.MenuItemConstructorOptions[] {
     const capture = this.options.sessionCapture;
     if (capture === undefined) return [];
+    // recording=false labels carry arm countdowns and fallback reasons from
+    // the service — show them verbatim; empty label falls back to idle.
     const stateLine = this.captureRecording
       ? `Capturing — ${this.captureRung ?? ''} ${this.captureLabel}`.trim()
-      : 'Session capture: idle';
+      : this.captureLabel !== ''
+        ? `Session capture: ${this.captureLabel}`
+        : 'Session capture: idle';
     return [
       { label: stateLine, enabled: false },
       {

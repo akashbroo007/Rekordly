@@ -1,3 +1,4 @@
+import { join } from 'node:path';
 import { WebContentsView, session, type Session, type WebContentsView as WebContentsViewType, type BrowserWindow } from 'electron';
 import type { Logger } from '@rekordly/shared';
 
@@ -20,6 +21,8 @@ export const SESSION_PARTITION = 'persist:session-capture';
 export interface EmbeddedViewOptions {
   logger: Logger;
   getWindow: () => BrowserWindow | null;
+  /** Fired once per created view so sources can observe the webContents. */
+  onWebContents?: (wc: Electron.WebContents) => void;
 }
 
 export class EmbeddedViewManager {
@@ -47,9 +50,13 @@ export class EmbeddedViewManager {
         nodeIntegration: false,
         webSecurity: true,
         autoplayPolicy: 'no-user-gesture-required',
+        // BUG 1 source 3: the PerformanceObserver preload streams resource
+        // entries to main as a third interception path.
+        preload: join(__dirname, '../preload/capture.js'),
       },
     });
     const wc = view.webContents;
+    this.options.onWebContents?.(wc);
     wc.setWindowOpenHandler(({ url }) => {
       // Keep the view on the room; external links die silently.
       this.options.logger.debug({ url: redactUrl(url) }, 'embedded view blocked window.open');
@@ -141,6 +148,16 @@ export class EmbeddedViewManager {
   getWebContents(): Electron.WebContents | null {
     if (this.view === null || this.view.webContents.isDestroyed()) return null;
     return this.view.webContents;
+  }
+
+  /**
+   * BUG 2b: bounds of the attached view (window-content-relative DIPs), or
+   * null when detached. R6's gdigrab crops to exactly this rectangle.
+   */
+  getViewBounds(): { x: number; y: number; width: number; height: number } | null {
+    if (this.view === null || !this.isAttached()) return null;
+    const b = this.view.getBounds();
+    return { x: b.x, y: b.y, width: b.width, height: b.height };
   }
 
   get currentRoomHost(): string | null {

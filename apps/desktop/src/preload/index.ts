@@ -340,6 +340,8 @@ const desktopApi: DesktopApi = {
     startShare: (sourceId) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureStartShare, sourceId),
     listScreenSources: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureListScreenSources),
     setConsent: (targetId, decision) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureConsentSet, targetId, decision),
+    getGpuMode: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureGetGpuMode),
+    setGpuMode: (mode) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureSetGpuMode, mode),
     onEvent: (callback) => {
       const listener = (_event: Electron.IpcRendererEvent, captureEvent: SessionCaptureEventDto): void => {
         callback(captureEvent);

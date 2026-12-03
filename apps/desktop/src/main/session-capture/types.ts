@@ -44,7 +44,14 @@ export interface TargetRuntime {
 
 /** One marker in a recording's sidecar. */
 export interface CaptureMarker {
-  type: 'rung-change' | 'gap' | 'loop' | 'segment' | 'offline-stop' | 'disk-floor';
+  type:
+    | 'rung-change'
+    | 'gap'
+    | 'loop'
+    | 'segment'
+    | 'offline-stop'
+    | 'disk-floor'
+    | 'black-frames';
   /** Epoch ms when the marker was appended. */
   at: number;
   note?: string;
@@ -75,6 +82,8 @@ export interface CaptureSidecar {
   /** Rung that produced the primary file. */
   rung: Rung;
   manifestHost: string | null;
+  /** BUG 3: rendition harvest outcome for the session. */
+  renditions: { seen: string[]; chosen: string | null; blurred: boolean };
   durationSeconds: number | null;
   codec: { video: string | null; audio: string | null; resolution: string | null } | null;
   parts: Array<{ file: string; rung: Rung; note?: string }>;
@@ -92,7 +101,14 @@ export interface PartStartOptions {
   /** Referer/Origin for the manifest + segment requests. */
   pageUrl: string;
   /** ffmpeg gdigrab input descriptor for R5/R6 (e.g. `desktop` or `title=...`). */
-  screenInput?: { kind: 'screen' | 'window'; name: string };
+  screenInput?: {
+    kind: 'screen' | 'window';
+    name: string;
+    /** BUG 2b: physical-pixel crop of the embedded view (R6 must not contain the taskbar). */
+    crop?: { offsetX: number; offsetY: number; width: number; height: number };
+  };
+  /** dshow loopback audio device name, when Windows offers one (R5/R6). */
+  loopbackAudio?: string | null;
   cookies?: Array<{ name: string; value: string; domain?: string }>;
   partIndex: number;
   partPath: string;

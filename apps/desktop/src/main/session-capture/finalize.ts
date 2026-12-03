@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { renameSync, existsSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import type { Logger } from '@rekordly/shared';
 import type { RecordingRepo, RecordingRecord } from '@rekordly/database';
@@ -12,15 +12,12 @@ import { sidecarPathFor, writeSidecar } from './sidecar';
  * recording-repo import path, so tags, search, notes and the storage manager
  * apply unchanged.
  *
- * One part  → that file IS the final recording.
- * Many parts, identical parameters (the usual R1→R2 case on one site):
- *           → lossless concat (`-c copy`) into ONE file — the rung change
- *             lands in the same physical file, with the rung-change marker
- *             in the sidecar.
- * Many parts, differing parameters (preview loop vs room feed):
- *           → part 1 is the primary entry; later parts become linked
- *             "(part N — rung Rx)" entries. Nothing is re-encoded; the
- *             sidecar of every entry carries the full session history.
+ * MUXING: R1–R3 parts are `.mkv` (mkv absorbs discontinuities and crash
+ * truncation). On stop EVERY part is remuxed to `.mp4` with
+ * `-movflags +faststart` and imported as its own entry — part 1 is the
+ * primary, later parts become linked "(part N — rung Rx)" entries. There is
+ * no concat step to fail and no fragmented-mp4 recovery dance: a truncated
+ * mkv is still a valid file up to its last cluster.
  */
 
 export interface FinalizeDeps {
@@ -45,74 +42,63 @@ export async function finalizeSession(
     throw new Error('No recoverable part files for this session');
   }
 
-  const finalPath = join(sessionDir, `${baseName}.mp4`);
-
-  let primaryPath: string;
-  let merged = false;
-  if (parts.length === 1) {
-    primaryPath = renamePart(parts[0]!.file, finalPath);
-  } else {
-    const params = await Promise.all(parts.map((p) => probeParams(deps.ffmpeg, p.file)));
-    const first = params[0] ?? null;
-    const allMatch = params.slice(1).every((p) => sameParams(first, p ?? null));
-    if (allMatch) {
-      // Identical parameters (the usual one-site case): the rung change lands
-      // in the SAME physical file via lossless concat.
-      primaryPath = await concatLossless(deps, parts.map((p) => p.file), finalPath);
-      for (const p of parts) {
-        if (p.file !== finalPath && existsSync(p.file)) unlinkSync(p.file);
-      }
-      merged = true;
-    } else {
-      // Parameter change across the rung switch — keep parts as separate
-      // entries; sidecars document the session for all of them.
-      primaryPath = renamePart(parts[0]!.file, finalPath);
-    }
+  // Remux every part to player-friendly mp4 (faststart). mkv parts get a
+  // full `-c copy` remux; mp4 parts get normalized the same way.
+  const finalNames: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    const finalName =
+      i === 0
+        ? join(sessionDir, `${baseName}.mp4`)
+        : join(sessionDir, `${baseName} (part ${i + 1} — rung ${part.rung}).mp4`);
+    await deps.ffmpeg.remux(part.file, finalName, { format: 'mp4' });
+    if (part.file !== finalName && existsSync(part.file)) unlinkSync(part.file);
+    finalNames.push(finalName);
   }
+  const primaryPath = finalNames[0]!;
 
-  // Primary sidecar: full session history at the final file. When the parts
-  // were merged (or part 1 renamed into the final), the parts list collapses
-  // to the one physical file that exists.
-  sidecar.parts = merged || primaryPath === finalPath
-    ? [{ file: basename(finalPath), rung: parts[0]!.rung, note: merged ? `${parts.length} parts merged losslessly` : undefined }]
-    : parts.map((p) => ({ file: basename(p.file), rung: p.rung }));
+  // Primary sidecar: full session history at the final file.
+  sidecar.parts = parts.map((p, i) => ({ file: basename(finalNames[i]!), rung: p.rung }));
   writeSidecar(primaryPath, sidecar);
 
   const ids = importEntry(deps, primaryPath, sidecar, baseName, null);
 
-  // Linked part entries (parameter change path): parts 2..n keep their own
-  // file + a copied sidecar so search/tags/storage apply unchanged.
-  if (parts.length > 1 && !merged) {
-    for (let i = 1; i < parts.length; i++) {
-      const part = parts[i]!;
-      if (!existsSync(part.file)) continue;
-      const partSidecar: CaptureSidecar = {
-        ...sidecar,
-        rung: part.rung,
-        parts: [{ file: basename(part.file), rung: part.rung }],
-        markers: sidecar.markers,
-      };
-      const extraIds = importEntry(deps, part.file, partSidecar, `${baseName} (part ${i + 1} — rung ${part.rung})`, ids[0] ?? null);
-      ids.push(...extraIds);
-    }
+  // Linked part entries: parts 2..n keep their own file + copied sidecar so
+  // search/tags/storage apply unchanged.
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i]!;
+    const partSidecar: CaptureSidecar = {
+      ...sidecar,
+      rung: part.rung,
+      parts: [{ file: basename(finalNames[i]!), rung: part.rung }],
+      markers: sidecar.markers,
+    };
+    writeSidecar(finalNames[i]!, partSidecar);
+    const extraIds = importEntry(
+      deps,
+      finalNames[i]!,
+      partSidecar,
+      `${baseName} (part ${i + 1} — rung ${part.rung})`,
+      ids[0] ?? null,
+    );
+    ids.push(...extraIds);
   }
 
   deps.logger.info({ recordingIds: ids.length, primaryPath: basename(primaryPath) }, 'session capture finalized');
   return { primaryPath, recordingIds: ids };
 }
 
-/** Boot-time orphan recovery: a killed process leaves playable fragmented mp4s. */
+/** Boot-time orphan recovery: a killed process leaves valid truncated parts. */
 export async function recoverOrphanedSessions(
   deps: FinalizeDeps,
   sessionsRoot: string,
 ): Promise<number> {
   if (!existsSync(sessionsRoot)) return 0;
-  const { readdirSync } = await import('node:fs');
   let recovered = 0;
   for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const dir = join(sessionsRoot, entry.name);
-    const partFiles = readdirSync(dir).filter((f) => /^part\d+\.mp4$/i.test(f));
+    const partFiles = readdirSync(dir).filter((f) => /^part\d+\.(mkv|mp4)$/i.test(f));
     if (partFiles.length === 0) continue;
     const anySidecar = readdirSync(dir).some((f) => f.endsWith('.rekordly.json'));
     if (anySidecar) continue; // already finalized
@@ -121,7 +107,7 @@ export async function recoverOrphanedSessions(
       const sidecar = emptySidecar(entry.name);
       const parts = partFiles
         .sort(naturalPartOrder)
-        .map((f) => ({ file: join(dir, f), rung: 'R6' as const }));
+        .map((f) => ({ file: join(dir, f), rung: /\.mkv$/i.test(f) ? ('R1' as const) : ('R6' as const) }));
       sidecar.parts = parts;
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       await finalizeSession(deps, dir, sidecar, `recovered_${entry.name}_${stamp}`);
@@ -143,8 +129,9 @@ export function emptySidecar(dirName: string): CaptureSidecar {
     consent: { decision: 'ask-later', askedAt: null, scriptVersion: 0 },
     viewerRole: 'spectator',
     rungHistory: [],
-    rung: 'R6',
+    rung: 'R1',
     manifestHost: null,
+    renditions: { seen: [], chosen: null, blurred: false },
     durationSeconds: null,
     codec: null,
     parts: [],
@@ -156,51 +143,6 @@ function naturalPartOrder(a: string, b: string): number {
   const na = Number(a.match(/\d+/)?.[0] ?? 0);
   const nb = Number(b.match(/\d+/)?.[0] ?? 0);
   return na - nb;
-}
-
-function renamePart(from: string, to: string): string {
-  if (existsSync(to)) unlinkSync(to);
-  renameSync(from, to);
-  return to;
-}
-
-interface ProbeParams {
-  video: string | null;
-  audio: string | null;
-  resolution: string | null;
-}
-
-function sameParams(a: ProbeParams | null, b: ProbeParams | null): boolean {
-  if (a === null || b === null) return false;
-  return a.video === b.video && a.audio === b.audio && a.resolution === b.resolution;
-}
-
-async function probeParams(ffmpeg: FfmpegService, file: string): Promise<ProbeParams | null> {
-  try {
-    const meta = await ffmpeg.getMetadata(file);
-    return {
-      video: meta.videoCodec ?? null,
-      audio: meta.audioCodec ?? null,
-      resolution: meta.resolution ?? null,
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function concatLossless(deps: FinalizeDeps, files: string[], outputPath: string): Promise<string> {
-  const listPath = `${outputPath}.concat.txt`;
-  writeFileSync(listPath, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'), 'utf8');
-  try {
-    await deps.ffmpeg.concat(listPath, outputPath);
-    return outputPath;
-  } finally {
-    try {
-      unlinkSync(listPath);
-    } catch {
-      /* best-effort cleanup */
-    }
-  }
 }
 
 /** Creates the library row through the recording repo (the scan-folder path). */
@@ -235,7 +177,11 @@ function importEntry(
 /** Short, searchable notes line from the sidecar — the library row's memory. */
 function sidecarNote(sidecar: CaptureSidecar): string {
   const rungs = sidecar.rungHistory.map((h) => h.rung).join('→') || sidecar.rung;
-  return `[session-capture] site=${sidecar.site} rung=${rungs} viewer_role=${sidecar.viewerRole} consent=${sidecar.consent.decision}${sidecar.manifestHost !== null ? ` manifest=${sidecar.manifestHost}` : ''}`;
+  const renditions =
+    sidecar.renditions.chosen !== null
+      ? ` rend=${sidecar.renditions.chosen.split('/').pop()?.split('?')[0] ?? 'chosen'}${sidecar.renditions.blurred ? ' blurred' : ''}`
+      : '';
+  return `[session-capture] site=${sidecar.site} rung=${rungs} viewer_role=${sidecar.viewerRole} consent=${sidecar.consent.decision}${sidecar.manifestHost !== null ? ` manifest=${sidecar.manifestHost}` : ''}${renditions}`;
 }
 
 /** Guard against double-import from the generic folder scan. */
