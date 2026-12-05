@@ -219,23 +219,6 @@ export const IPC_CHANNELS = {
   updatesInstall: 'updates:install',
   updatesEvent: 'updates:event',
 
-  // --- Session Capture (DVR with a viewfinder) ---
-  sessionCaptureGetStatus: 'session-capture:get-status',
-  sessionCaptureListTargets: 'session-capture:list-targets',
-  sessionCaptureAddTarget: 'session-capture:add-target',
-  sessionCaptureRemoveTarget: 'session-capture:remove-target',
-  sessionCaptureSetTargetEnabled: 'session-capture:set-target-enabled',
-  sessionCaptureOpenRoom: 'session-capture:open-room',
-  sessionCaptureCloseRoomView: 'session-capture:close-room-view',
-  sessionCaptureStart: 'session-capture:start',
-  sessionCaptureStop: 'session-capture:stop',
-  sessionCaptureStartShare: 'session-capture:start-share',
-  sessionCaptureListScreenSources: 'session-capture:list-screen-sources',
-  sessionCaptureConsentSet: 'session-capture:consent-set',
-  sessionCaptureGetGpuMode: 'session-capture:get-gpu-mode',
-  sessionCaptureSetGpuMode: 'session-capture:set-gpu-mode',
-  sessionCaptureEvent: 'session-capture:event',
-
   // --- Storage (Phase 9) ---
   storageGetStats: 'storage:get-stats',
   storageScan: 'storage:scan',
@@ -1027,73 +1010,6 @@ export interface LibrarySearchResultDto {
  * R4 guest access (behaves as R1/R3) · R5 external screen share ·
  * R6 last-resort capture of our own embedded view.
  */
-export type CaptureRungDto = 'R1' | 'R2' | 'R3' | 'R4' | 'R5' | 'R6';
-
-/** Generic room-state classification from the watcher's page/text probes. */
-export type RoomStateDto = 'public' | 'private' | 'group' | 'offline' | 'unknown';
-
-/** Who the app believes it is in the room, stamped into file metadata. */
-export type ViewerRoleDto = 'spectator' | 'guest' | 'payer' | 'cowatch';
-
-/** Per-creator persisted consent for the disclosure script. */
-export type ConsentDecisionDto = 'yes' | 'no' | 'ask-later';
-
-export interface CaptureTargetDto {
-  id: string;
-  /** Site host the room lives on (no scheme, no path, no tokens). */
-  siteHost: string;
-  /** Full room URL the embedded view loads. */
-  roomUrl: string;
-  displayName: string;
-  enabled: boolean;
-  roomState: RoomStateDto;
-  /** Rung of the active/last capture for this target (null = never armed). */
-  rung: CaptureRungDto | null;
-  recording: boolean;
-  consent: ConsentDecisionDto | 'unset';
-  addedAt: string;
-  lastCheckedAt?: string;
-}
-
-export interface CaptureStatusDto {
-  recording: boolean;
-  rung: CaptureRungDto | null;
-  targetId: string | null;
-  displayName: string | null;
-  viewerRole: ViewerRoleDto | null;
-  startedAt: number | null;
-  elapsedSeconds: number;
-  partIndex: number;
-  outputPath: string | null;
-  /** Bundled loopback audio availability for R5/R6 ('missing' → UI documents the driver). */
-  screenAudio: 'available' | 'missing' | 'unknown';
-  /** Consent request awaiting an answer in the renderer (null = none). */
-  pendingConsent: { requestId: string; targetId: string; displayName: string; script: string; share: boolean } | null;
-}
-
-export type SessionCaptureEventTypeDto =
-  | 'armed'
-  | 'started'
-  | 'rung-changed'
-  | 'stopped'
-  | 'failed'
-  | 'consent-requested'
-  | 'room-state';
-
-export interface SessionCaptureEventDto {
-  type: SessionCaptureEventTypeDto;
-  targetId?: string;
-  rung?: CaptureRungDto;
-  message?: string;
-  timestamp: string;
-}
-
-export interface ScreenSourceDto {
-  id: string;
-  name: string;
-  kind: 'screen' | 'window';
-}
-
 export interface StorageStatsDto {
   totalRecordings: number;
   totalSizeBytes: number;
@@ -1688,29 +1604,6 @@ export interface DesktopApi {
   automation: {
     /** Manually runs the automation pipeline for one recording. */
     runForRecording(recordingId: string): Promise<{ ran: string[]; errors: string[] }>;
-  };
-  sessionCapture: {
-    getStatus(): Promise<CaptureStatusDto>;
-    listTargets(): Promise<CaptureTargetDto[]>;
-    addTarget(input: { url: string; displayName?: string }): Promise<CaptureTargetDto>;
-    removeTarget(id: string): Promise<void>;
-    setTargetEnabled(id: string, enabled: boolean): Promise<void>;
-    /** Loads (or reloads) the performer's room in the embedded view. */
-    openRoom(id: string): Promise<void>;
-    /** Detaches the embedded room view from the window. */
-    closeRoomView(): Promise<void>;
-    /** Starts a capture: given target, or whatever surface the view offers. */
-    start(targetId?: string): Promise<CaptureStatusDto>;
-    stop(): Promise<void>;
-    /** R5 — pick a screen/window source and record it 1:1. */
-    startShare(sourceId?: string): Promise<CaptureStatusDto>;
-    listScreenSources(): Promise<ScreenSourceDto[]>;
-    /** Persists a consent answer made outside the prompt flow. */
-    setConsent(targetId: string, decision: ConsentDecisionDto): Promise<void>;
-    /** R6 black-frames fallback — full GPU off, applied after restart. */
-    getGpuMode(): Promise<'default' | 'gpu-off'>;
-    setGpuMode(mode: 'default' | 'gpu-off'): Promise<void>;
-    onEvent(callback: (event: SessionCaptureEventDto) => void): () => void;
   };
   updates: {
     /** Last known update state (also pushed via onEvent). */

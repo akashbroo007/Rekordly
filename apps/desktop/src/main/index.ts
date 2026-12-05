@@ -1,5 +1,5 @@
 
-import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { existsSync, renameSync } from 'node:fs';
 import { statfs } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -66,8 +66,6 @@ import { startLagProbe } from './lag-probe';
 import { refreshCreatorAvatar } from './creator-avatars';
 import { initAppUpdater } from './updater';
 import { registerMediaScheme, registerMediaProtocolHandler } from './media-protocol';
-import { SessionCaptureService } from './session-capture';
-import type { CaptureRungDto } from '@rekordly/shared/contracts';
 
 // ponytail: privileged schemes must be registered before app ready.
 registerMediaScheme();
@@ -258,20 +256,7 @@ if (!app.isPackaged) {
   app.setPath('userData', join(app.getPath('appData'), 'Rekordly (dev)'));
 }
 
-// BUG 2a: gdigrab of a GPU-composited WebContentsView reads black. Shipping
-// software compositing keeps a real surface in the Windows DWM for the R6
-// grab; the settings toggle (gpu-mode.json, written from the Session Capture
-// page) adds the full --disable-gpu fallback for machines where compositing
-// off is not enough. Must run before app ready.
-try {
-  app.commandLine.appendSwitch('disable-gpu-compositing');
-  const gpuModeRaw = readFileSync(join(app.getPath('userData'), 'session-capture', 'gpu-mode.json'), 'utf8');
-  if ((JSON.parse(gpuModeRaw) as { mode?: string }).mode === 'gpu-off') {
-    app.commandLine.appendSwitch('disable-gpu');
-  }
-} catch {
-  /* missing mode file / pre-ready path — compositing switch already applied */
-}
+// BUG 2a retired with session capture — no gpu-mode.json is read anymore.
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -855,28 +840,6 @@ async function bootstrap(): Promise<void> {
 
   trayController = new TrayController({ getWindow: () => mainWindow, logger });
   const tray = trayController;
-
-  // ponytail: session capture — the DVR with a viewfinder. Its handlers
-  // close over live capture state, so the service attaches its own IPC in
-  // start(); the tray gets Start/Stop + the active acquisition rung.
-  const sessionCapture = new SessionCaptureService({
-    logger,
-    getWindow: () => mainWindow,
-    userDataDir: dirs.userData,
-    recordingsDir: dirs.recordingsDir,
-    recordingRepo,
-    ffmpeg,
-    notifications,
-    onRungChanged: (rung: CaptureRungDto | null, recording, label) => {
-      // recording=false carries tray labels too (arm countdown, fallback
-      // reason, idle) — pass them through so the tray always shows the
-      // current state of the ladder.
-      tray.setCaptureStatus(rung, recording, label);
-    },
-  });
-  sessionCapture.on('event', (event) => {
-    sendToRenderer(IPC_CHANNELS.sessionCaptureEvent, event);
-  });
 
   // Start monitoring on app ready
   // ponytail: stale rows from a force-killed session must not block boot —
@@ -1615,12 +1578,6 @@ async function bootstrap(): Promise<void> {
     jobRepo,
   });
 
-  try {
-    sessionCapture.start();
-  } catch (err) {
-    logger.error({ err }, 'session capture failed to start — feature disabled this run');
-  }
-
   // ponytail: starts the in-app update checker (GitHub Releases). Only the
   // packaged NSIS build self-updates; dev/portable stay idle (banner hides).
   let appUpdater: ReturnType<typeof initAppUpdater> | null = null;
@@ -1719,11 +1676,6 @@ async function bootstrap(): Promise<void> {
         tor.stop();
       } catch {
         /* stopping the proxy must not block quit */
-      }
-      try {
-        sessionCapture.destroy();
-      } catch {
-        /* stopping the capture must not block quit */
       }
       try {
         database.close();

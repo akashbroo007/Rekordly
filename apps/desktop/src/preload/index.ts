@@ -11,7 +11,6 @@ import type {
   ProxyStatusDto,
   UploadEventDto,
   UpdateStatusDto,
-  SessionCaptureEventDto,
 } from '@rekordly/shared/contracts';
 
 const desktopApi: DesktopApi = {
@@ -324,31 +323,6 @@ const desktopApi: DesktopApi = {
       ipcRenderer.on(IPC_CHANNELS.editorExportProgress, listener);
       return () => {
         ipcRenderer.removeListener(IPC_CHANNELS.editorExportProgress, listener);
-      };
-    },
-  },
-  sessionCapture: {
-    getStatus: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureGetStatus),
-    listTargets: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureListTargets),
-    addTarget: (input) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureAddTarget, input),
-    removeTarget: (id) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureRemoveTarget, id),
-    setTargetEnabled: (id, enabled) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureSetTargetEnabled, id, enabled),
-    openRoom: (id) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureOpenRoom, id),
-    closeRoomView: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureCloseRoomView),
-    start: (targetId) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureStart, targetId),
-    stop: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureStop),
-    startShare: (sourceId) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureStartShare, sourceId),
-    listScreenSources: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureListScreenSources),
-    setConsent: (targetId, decision) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureConsentSet, targetId, decision),
-    getGpuMode: () => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureGetGpuMode),
-    setGpuMode: (mode) => ipcRenderer.invoke(IPC_CHANNELS.sessionCaptureSetGpuMode, mode),
-    onEvent: (callback) => {
-      const listener = (_event: Electron.IpcRendererEvent, captureEvent: SessionCaptureEventDto): void => {
-        callback(captureEvent);
-      };
-      ipcRenderer.on(IPC_CHANNELS.sessionCaptureEvent, listener);
-      return () => {
-        ipcRenderer.removeListener(IPC_CHANNELS.sessionCaptureEvent, listener);
       };
     },
   },

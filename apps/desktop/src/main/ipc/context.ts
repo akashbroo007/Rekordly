@@ -42,8 +42,6 @@ export interface IpcContext {
   push: PushNotifier;
   /** Post-recording automation pipeline. */
   automation: AutomationService;
-  /** Session capture (DVR with a viewfinder) — status for the status bar. */
-  sessionCapture?: { getStatus: () => unknown };
   logRepo: LogRepo;
   creatorRepo: CreatorRepo;
   recordingRepo: RecordingRepo;

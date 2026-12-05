@@ -73,9 +73,6 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: fileURLToPath(new URL('./src/preload/index.ts', import.meta.url)),
-          // Embedded session-capture view preload — PerformanceObserver
-          // manifest source (BUG 1 source 3).
-          capture: fileURLToPath(new URL('./src/preload/capture.ts', import.meta.url)),
         },
       },
     },
