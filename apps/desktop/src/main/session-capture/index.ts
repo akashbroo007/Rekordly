@@ -451,15 +451,20 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
 
     // Arm: make sure the room page is running in the view (detached is fine).
     this.interceptor.forget();
+    this.interceptor.setProbePageUrl(target.roomUrl);
     const sinceArm = Date.now();
     await this.view.loadRoom(target.roomUrl, false);
 
-    // Probe window with a live arm countdown in the tray. GATE: a recording
-    // may NOT start on R6 while a manifest is being served — the fallback is
-    // allowed only when the whole window passed with zero intercepted
-    // playlists (same host first, then any host, because playlists often
-    // ride a CDN host that differs from the site).
+    // Probe the FULL window: the first raw manifest is often the promo ad
+    // (the CDN serves it through every rendition URL until the player lands
+    // on the real feed), so keep polling until a LIVE-verified manifest shows
+    // up or the window closes. GATE: a recording may NOT start on R6 while a
+    // live manifest is being served; the fallback needs a genuinely dead
+    // window (same host first, then any host — playlists often ride a CDN
+    // host that differs from the site).
     let manifest: { url: string; host: string; blurred: boolean; seen: string[]; advertOnly: boolean } | null = null;
+    let sawAdvertOnly = false;
+    let lastVerifiedUrl: string | null = null;
     const deadline = Date.now() + ARM_PROBE_MS;
     let countdownTimer: NodeJS.Timeout | null = null;
     try {
@@ -473,8 +478,26 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
           this.interceptor.getNewestSince(sinceArm, target.siteHost) ??
           (deadline - Date.now() < ARM_PROBE_MS / 2 ? this.interceptor.getNewestSince(sinceArm) : null);
         if (found !== null) {
-          manifest = found;
-          break;
+          if (found.advertOnly) {
+            sawAdvertOnly = true;
+          } else if (found.url !== lastVerifiedUrl) {
+            // Verify live-ness ourselves — the harvest may not have caught up
+            // yet (session cookies + room referer ride on the probe).
+            const classification = await classifyPlaylist(this.view.getSession(), found.url, { pageUrl: target.roomUrl });
+            lastVerifiedUrl = found.url;
+            if (classification === null) {
+              // Probe failed (network) — do not punish our own fetch; the
+              // recorder's launchPart gate re-verifies before spawning.
+              manifest = found;
+              break;
+            }
+            if (classification.live) {
+              manifest = found;
+              break;
+            }
+            sawAdvertOnly = true;
+            logUrl('advert-rejected', found.url);
+          }
         }
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, 500);
@@ -490,13 +513,15 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       ? this.runtimeState.get(target.id)!.state
       : provisionalState;
 
-    // GATE: never take R6 while a manifest is being served.
+    // GATE: never take R6 while a live manifest is being served.
     if (manifest === null) {
       const lateManifest =
         this.interceptor.getNewestSince(sinceArm, target.siteHost) ?? this.interceptor.getNewestSince(sinceArm);
-      if (lateManifest !== null) {
+      if (lateManifest !== null && !lateManifest.advertOnly) {
         manifest = lateManifest;
         this.deps.onRungChanged(null, false, 'Manifest arrived during fallback — staying on the ladder');
+      } else if (lateManifest !== null) {
+        sawAdvertOnly = true;
       }
     }
 
@@ -511,14 +536,14 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     // Dummy-video gate: when every rendition URL resolves to the promo/ad
     // VOD, there is NO live surface — recording anything (even R6) captures
     // the logo-card loop. Report it and leave the target armed.
-    if (manifest?.advertOnly === true) {
-      const reason = 'Only the promo loop is being served — no live surface (model offline or show not visible). Nothing recorded.';
+    if (manifest === null && sawAdvertOnly) {
+      const reason = 'Only the promo loop is being served — no live surface (the site is not sending this show to your view). Nothing recorded.';
       this.deps.logger.warn({ creator: target.displayName }, 'manifest harvest is advert-only — refusing to record the dummy');
       this.deps.onRungChanged(null, false, 'Promo loop only — no live surface, nothing recorded');
       this.deps.notifications.send({
         level: 'warn',
         title: 'No live surface',
-        message: `${target.displayName}: the site is only serving its promo loop right now. The watcher stays armed and will record the moment a real surface appears.`,
+        message: `${target.displayName}: the site is only serving its promo loop to your view right now. If the show is visible in your embedded view, the next arm will capture it the moment its feed is served. The watcher stays armed.`,
       });
       this.emitEvent('failed', { targetId: target.id, message: reason });
       return this.getStatus();
@@ -617,11 +642,12 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
         return found !== null ? { url: found.url, host: found.host } : null;
       },
       verifyLiveManifest: async (url) => {
-        const classification = await classifyPlaylist(this.view.getSession(), url);
-        if (classification !== null && !classification.live) {
-          logUrl('advert-rejected', url);
-        }
-        return classification?.live ?? false;
+        const classification = await classifyPlaylist(this.view.getSession(), url, { pageUrl: target.roomUrl });
+        // A fetch failure must not block a capture — only a DEFINITIVE ad/VOD
+        // body refuses. (The ad always answers 200 with a classifiable body.)
+        if (classification === null) return true;
+        if (!classification.live) logUrl('advert-rejected', url);
+        return classification.live;
       },
       getFreeDiskBytes: (dir) => freeDiskBytes(dir),
       onSidecarUpdate: (updated) => {

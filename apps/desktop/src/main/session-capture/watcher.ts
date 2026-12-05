@@ -83,9 +83,10 @@ export class Watcher {
     this.deps.setRuntime(target.id, { state: newState, offlineSince });
 
     if (
-      prev.state !== newState &&
-      newState !== 'unknown' &&
-      prev.state !== 'unknown'
+      (prev.state !== newState && newState !== 'unknown' && prev.state !== 'unknown') ||
+      // A target added while a private/group show is ALREADY running has no
+      // transition — the first definitive reading IS the arm trigger.
+      ((newState === 'private' || newState === 'group') && prev.state === 'unknown')
     ) {
       this.deps.onTransition(target, prev.state, newState);
     }

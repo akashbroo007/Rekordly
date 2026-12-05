@@ -59,10 +59,14 @@ export interface PlaylistClassification {
   finalUrl: string | null;
 }
 
-export async function classifyPlaylist(session: Session, url: string): Promise<PlaylistClassification | null> {
+export async function classifyPlaylist(
+  session: Session,
+  url: string,
+  context?: { pageUrl?: string; cookies?: Array<{ name: string; value: string }> },
+): Promise<PlaylistClassification | null> {
   try {
     const response = await session.fetch(url, {
-      headers: { 'User-Agent': browserUserAgent() },
+      headers: await probeHeaders(session, url, context),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     if (response.status !== 200) return null;
@@ -76,6 +80,38 @@ export async function classifyPlaylist(session: Session, url: string): Promise<P
     return null;
   }
 }
+
+/**
+ * Probe headers that mirror what the embedded player itself sends — cookies
+ * from the partition (entitlement) plus the room page as Referer/Origin.
+ * Anonymous probes of genuinely live rooms get 302'd to the /cpa/ ad VOD;
+ * the player's context is what separates the show from the loop.
+ */
+async function probeHeaders(
+  session: Session,
+  url: string,
+  context?: { pageUrl?: string; cookies?: Array<{ name: string; value: string }> },
+): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'User-Agent': browserUserAgent() };
+  if (context?.pageUrl !== undefined && context.pageUrl !== '') {
+    headers['Referer'] = context.pageUrl;
+    try {
+      headers['Origin'] = new URL(context.pageUrl).origin;
+    } catch {
+      /* no origin — fine */
+    }
+  }
+  try {
+    const cookies =
+      context?.cookies ??
+      (await session.cookies.get({ url: new URL(url).origin })).map((c) => ({ name: c.name, value: c.value }));
+    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+    if (cookieHeader !== '') headers['Cookie'] = cookieHeader;
+  } catch {
+    /* cookie jar unreadable — probe continues without it */
+  }
+  return headers;
+}
 const RESOLUTION_LADDER = [2160, 1440, 1080, 720, 480, 360, 240] as const;
 const PROCESS_TTL_MS = 5_000;
 
@@ -86,6 +122,7 @@ export class RenditionHarvester {
   constructor(
     private readonly session: Session,
     private readonly logger: Logger,
+    private readonly getProbeContext: () => { pageUrl?: string } = () => ({}),
   ) {}
 
   /** Parses + probes one playlist URL. Deduped per URL within the TTL. */
@@ -110,7 +147,8 @@ export class RenditionHarvester {
   }
 
   private async harvest(url: string): Promise<RenditionHarvest | null> {
-    const body = await fetchPlaylist(this.session, url);
+    const context = this.getProbeContext();
+    const body = await fetchPlaylist(this.session, url, context);
     if (body === null) return null;
 
     const seen: string[] = [];
@@ -143,12 +181,22 @@ export class RenditionHarvester {
       });
     }
 
-    // 3b. bare `<id>.m3u8` substitution up the ladder from the current URL.
+    // 3b. bare `<id>.m3u8` substitution — group/party masters name their
+    // source variant BARE (no `NNNp` token), so generate ladder candidates
+    // from a bare URL the other direction too.
     const currentRes = resolutionFromUri(url);
     if (currentRes !== null) {
       for (const height of RESOLUTION_LADDER) {
         if (height === currentRes) continue;
         const substituted = url.replace(/(\d{3,4})p/, `${height}p`);
+        if (substituted !== url) {
+          seen.push(substituted);
+          candidates.push({ url: substituted, resolution: height, blurred: substituted.includes('_blurred'), source: 'substitution' });
+        }
+      }
+    } else if (/(^|\/)(\d+)\.m3u8/.test(url)) {
+      for (const height of RESOLUTION_LADDER) {
+        const substituted = url.replace(/\.m3u8/, `_${height}p.m3u8`);
         if (substituted !== url) {
           seen.push(substituted);
           candidates.push({ url: substituted, resolution: height, blurred: substituted.includes('_blurred'), source: 'substitution' });
@@ -172,7 +220,7 @@ export class RenditionHarvester {
     let probed = 0;
     let allAdvert = true;
     for (const candidate of ranked) {
-      const classification = await classifyPlaylist(this.session, candidate.url);
+      const classification = await classifyPlaylist(this.session, candidate.url, context);
       if (classification === null) continue;
       probed++;
       if (classification.live) {
@@ -208,11 +256,15 @@ export class RenditionHarvester {
 }
 
 /** GET a playlist body through the partition (cookies ride along). */
-async function fetchPlaylist(session: Session, url: string): Promise<string | null> {
+async function fetchPlaylist(
+  session: Session,
+  url: string,
+  context?: { pageUrl?: string },
+): Promise<string | null> {
   try {
     // ses.fetch runs on the partition's own cookie jar and network stack.
     const response = await session.fetch(url, {
-      headers: { 'User-Agent': browserUserAgent() },
+      headers: await probeHeaders(session, url, context),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     if (response.status !== 200) return null;

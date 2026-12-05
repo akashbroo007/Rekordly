@@ -53,6 +53,10 @@ export class ManifestInterceptor {
   private readonly harvesters = new Map<string, RenditionHarvester>();
   private readonly harvests = new Map<string, RenditionHarvest | null>();
   private readonly debuggedTargets = new WeakSet<WebContents>();
+  /** Room page used as Referer/Origin for probe requests (set at arm time). */
+  private probePageUrl: string | undefined;
+  /** Newest LIVE harvest per host — a live result must never be shadowed by a later ad-variant harvest. */
+  private readonly liveHarvests = new Map<string, { url: string; at: number; blurred: boolean; seen: string[] }>();
 
   constructor(
     private readonly session: Session,
@@ -133,6 +137,11 @@ export class ManifestInterceptor {
     }
   }
 
+  /** Referer/Origin the harvest probes should present (the room page). */
+  setProbePageUrl(url: string | undefined): void {
+    this.probePageUrl = url;
+  }
+
   /** Central recording point: newest-wins + capture.log + rendition harvest. */
   record(url: string, contentType: string | null, source: ObservedManifest['source']): void {
     let host: string;
@@ -150,7 +159,7 @@ export class ManifestInterceptor {
     // BUG 3: harvest renditions from every intercepted playlist.
     let harvester = this.harvesters.get(host);
     if (harvester === undefined) {
-      harvester = new RenditionHarvester(this.session, this.logger);
+      harvester = new RenditionHarvester(this.session, this.logger, () => ({ pageUrl: this.probePageUrl }));
       this.harvesters.set(host, harvester);
     }
     const harvesterRef = harvester;
@@ -159,6 +168,12 @@ export class ManifestInterceptor {
       .then((harvest: RenditionHarvest | null) => {
         this.harvests.set(host, harvest);
         if (harvest !== null && harvest.chosenUrl !== null) {
+          this.liveHarvests.set(host, {
+            url: harvest.chosenUrl,
+            at: harvest.at,
+            blurred: harvest.blurred,
+            seen: harvest.seen,
+          });
           logUrl('harvest', harvest.chosenUrl);
         }
       })
@@ -169,6 +184,7 @@ export class ManifestInterceptor {
     this.newestByHost.clear();
     this.newest = null;
     this.harvests.clear();
+    this.liveHarvests.clear();
   }
 
   private pick(host?: string): { url: string; host: string; at: number; blurred: boolean; seen: string[]; advertOnly: boolean } | null {
@@ -178,14 +194,19 @@ export class ManifestInterceptor {
       host !== undefined
         ? (this.harvests.get(host) ?? null)
         : ([...this.harvests.values()].find((h) => h !== null) ?? null);
-    if (harvest !== null && harvest.chosenUrl !== null) {
+    const live: { url: string; at: number; blurred: boolean; seen: string[] } | undefined =
+      host !== undefined ? this.liveHarvests.get(host) : [...this.liveHarvests.values()].sort((a, b) => b.at - a.at)[0];
+
+    // A LIVE harvest outranks everything — a later ad-variant harvest must
+    // never shadow a real feed that was verified moments ago.
+    if (live !== undefined) {
       return {
-        url: harvest.chosenUrl,
+        url: live.url,
         host: host ?? raw?.host ?? '',
-        at: harvest.at,
-        blurred: harvest.blurred,
-        seen: harvest.seen,
-        advertOnly: harvest.advertOnly,
+        at: live.at,
+        blurred: live.blurred,
+        seen: live.seen,
+        advertOnly: false,
       };
     }
     if (raw !== null && raw !== undefined) {
