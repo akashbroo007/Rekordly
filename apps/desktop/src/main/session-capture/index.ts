@@ -20,6 +20,7 @@ import { CaptureSession, freeDiskBytes, probeLoopbackAudioDevice } from './recor
 import { TargetStore } from './target-store';
 import { ConsentStore, consentScriptFor } from './consent';
 import { Watcher } from './watcher';
+import { MouflonProxy } from './mouflon';
 import { finalizeSession, recoverOrphanedSessions } from './finalize';
 import { sanitizeName } from './sidecar';
 import { initCaptureLog, logUrl } from './capture-log';
@@ -74,6 +75,8 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
   private readonly consent: ConsentStore;
   private watcher: Watcher | null = null;
   private session: CaptureSession | null = null;
+  /** MOUFLON deobfuscation proxy for the active session (stripchat playlists). */
+  private mouflon: MouflonProxy | null = null;
   private activeTargetId: string | null = null;
   private activeSidecar: CaptureSidecar | null = null;
   private activePartsDir: string | null = null;
@@ -548,7 +551,15 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
       return this.getStatus();
     }
 
-    const rung: Rung = manifest !== null ? (rungForState(state) ?? 'R1') : 'R6';
+    // Surface truth beats room-state truth for the rung label: a ticket/
+    // group show served as the blurred preview is R2 (free private preview),
+    // whatever the room page calls itself.
+    const rung: Rung = manifest !== null ? (manifest.blurred ? 'R2' : (rungForState(state) ?? 'R1')) : 'R6';
+
+    // Fresh deobfuscation proxy per arm — stripchat's real playlists are
+    // MOUFLON-obfuscated and ffmpeg cannot read them directly.
+    void this.mouflon?.stop();
+    this.mouflon = new MouflonProxy({ session: this.view.getSession(), logger: this.deps.logger });
 
     await this.launchSession({
       target,
@@ -648,6 +659,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
         if (!classification.live) logUrl('advert-rejected', url);
         return classification.live;
       },
+      wrapManifestUrl: async (url) => (await this.mouflon?.wrap(url)) ?? null,
       getFreeDiskBytes: (dir) => freeDiskBytes(dir),
       onSidecarUpdate: (updated) => {
         this.activeSidecar = updated;
@@ -777,6 +789,8 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     this.emitEvent('stopped', { message: reason });
 
     if (session === null || sidecar === null || partsDir === null || baseName === null) return;
+    void this.mouflon?.stop();
+    this.mouflon = null;
     if (targetId !== null && targetId.startsWith('share:')) {
       this.view.detach();
     }

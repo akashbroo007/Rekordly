@@ -57,6 +57,12 @@ export interface CaptureSessionOptions {
    * dummy video, never the show.
    */
   verifyLiveManifest: (url: string) => Promise<boolean>;
+  /**
+   * MOUFLON wrapper (stripchat): given a live manifest URL, returns a local
+   * ffmpeg-ready playlist URL when the upstream is obfuscated, or null when
+   * it reads as-is. Applied AFTER the liveness gate, on every part launch.
+   */
+  wrapManifestUrl?: (url: string) => Promise<string | null>;
   getFreeDiskBytes: (dir: string) => Promise<number | null>;
   onSidecarUpdate: (sidecar: CaptureSidecar) => void;
 }
@@ -192,6 +198,14 @@ export class CaptureSession extends EventEmitter<CaptureSessionEvents> {
         });
         await this.stop('stream-ended');
         return;
+      }
+      // MOUFLON (stripchat): real playlists hide every segment URI behind a
+      // `#EXT-X-MOUFLON:URI:` tag with a dummy URI line — ffmpeg 404s on all
+      // of them. The proxy serves a deobfuscated playlist instead. wrap()
+      // returns null for plain playlists; a null return leaves the URL as-is.
+      const wrapped = await this.options.wrapManifestUrl?.(opts.manifestUrl);
+      if (wrapped !== undefined && wrapped !== null) {
+        opts.manifestUrl = wrapped;
       }
     }
     const args = isScreen ? this.screenArgs(opts, partPath) : this.manifestArgs(opts, partPath);

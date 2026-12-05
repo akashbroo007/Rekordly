@@ -135,7 +135,7 @@ export class RenditionHarvester {
   }
 
   private async harvest(url: string): Promise<RenditionHarvest | null> {
-    const body = await fetchPlaylist(this.session, url);
+    const body = await fetchPlaylistBody(this.session, url);
     if (body === null) return null;
 
     const seen: string[] = [];
@@ -243,7 +243,7 @@ export class RenditionHarvester {
 }
 
 /** GET a playlist body through the partition (cookies ride along). */
-async function fetchPlaylist(session: Session, url: string): Promise<string | null> {
+export async function fetchPlaylistBody(session: Session, url: string): Promise<string | null> {
   try {
     // ses.fetch runs on the partition's own cookie jar and network stack.
     const response = await session.fetch(url, {
