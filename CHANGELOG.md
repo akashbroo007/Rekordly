@@ -2,6 +2,12 @@
 
 All notable changes to the Rekordly desktop app. Versions follow the GitHub release tags (`v<version>`); the release notes for each tag are extracted from the matching section below.
 
+## 1.1.4
+
+### Fixed
+
+- **Chaturbate recordings died during site slowdowns instead of recovering.** When chaturbate's edge/CDN stopped serving a session mid-recording (or the site itself slowed down — a verified ~22 minute window where *every* request timed out while the broadcast kept running), the stall watchdog correctly tore the stalled capture down, but the recovery path then killed the whole recording: a degraded (site-unreachable) live check was misread as "broadcast over". Degraded checks are now never treated as offline during mid-recording re-resolution — only a definitive offline answer ends the recording — and the recovery loop keeps retrying the extraction for up to 30 minutes while the platform is unreachable, continuing in a new part the moment it answers. If the stream genuinely ends during the wait, what was captured is still saved normally. Long recordings now survive transient site outages and finish automatically instead of failing.
+
 ## 1.1.3
 
 ### Fixed
