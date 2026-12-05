@@ -373,3 +373,117 @@ describe('RecordingService URL-expiry re-resolve (plan §4 class B)', () => {
     },
   );
 });
+
+// ponytail (chaturbate 2026-12-05 incident): a site-wide slowdown timed out
+// EVERY request for ~22 min while the broadcast kept running. The stall
+// watchdog tore the capture down, the re-resolve's live check timed out, and
+// the job failed instead of recovering. The fix: a bounded recovery window
+// that retries the extraction until the platform answers again.
+describe('RecordingService platform-outage recovery during re-resolve', () => {
+  const deadProxyUrl = 'http://127.0.0.1:6153/index.m3u8';
+  const stallError = (): AppError =>
+    new AppError({
+      code: 'FFMPEG_HLS_DOWNLOAD_FAILED',
+      message: 'live capture stalled — no media progress for 90s (connection stalled), restarting capture',
+      recoverable: true,
+    });
+
+  itNeedsFfmpeg(
+    'keeps retrying re-resolution while the platform is unreachable, then continues in a new part',
+    { timeout: 90_000 },
+    async () => {
+      const outputDir = await mkdtemp(join(tmpdir(), 'rekordly-outage-'));
+      const { repo } = createRepo();
+      const freshUrl = 'https://fresh.example/live.m3u8?token=renewed';
+      let resolveCalls = 0;
+      const resolveStream = vi.fn(async (job: RecordingJobRecord): Promise<StreamObject | null> => {
+        resolveCalls += 1;
+        // The incident shape: chaturbate itself is unreachable — every
+        // request times out. The site recovers on the 3rd attempt.
+        if (resolveCalls <= 2) throw new Error('Request timed out');
+        return { ...baseStream, streamUrl: freshUrl, title: job.title };
+      });
+      const { service, fakeYtDlp } = createService({
+        repo,
+        outputDir,
+        resolveStream,
+        minMeaningfulCaptureSeconds: 0,
+      });
+      service.updateSettings({ retryDelay: 50 });
+      const fixtureBytes = fixturePath as string;
+      let calls = 0;
+      fakeYtDlp.download.mockImplementation(async (_jobId: string, _url: string, outputPath: string) => {
+        calls += 1;
+        await copyFile(fixtureBytes, outputPath);
+        if (calls === 1) throw stallError();
+        return { filePath: outputPath, duration: 0, stopped: false, durationCapReached: false };
+      });
+
+      const jobId = await service.startRecording({ ...baseStream, streamUrl: deadProxyUrl });
+      expect(await waitForStatus(repo, jobId, ['completed'])).toBe('completed');
+
+      // The outage did NOT kill the job: extraction retried until it answered,
+      // then the capture continued in a new part with the fresh URL.
+      expect(fakeYtDlp.download).toHaveBeenCalledTimes(2);
+      expect(fakeYtDlp.download.mock.calls[1]?.[1]).toBe(freshUrl);
+      expect(resolveCalls).toBe(3);
+      expect(repo.getJob(jobId)?.attempts).toBe(1);
+    },
+  );
+
+  it('gives up with the original failure when the recovery window is exhausted', async () => {
+    const outputDir = await mkdtemp(join(tmpdir(), 'rekordly-outage-'));
+    const { repo } = createRepo();
+    const resolveStream = vi.fn(async (_job: RecordingJobRecord): Promise<StreamObject | null> => {
+      throw new Error('Request timed out');
+    });
+    const { service, fakeYtDlp } = createService({
+      repo,
+      outputDir,
+      resolveStream,
+      reResolveRecoveryWindowMs: 300,
+    });
+    service.updateSettings({ retryDelay: 50 });
+    fakeYtDlp.download.mockRejectedValue(stallError());
+
+    const jobId = await service.startRecording({ ...baseStream, streamUrl: deadProxyUrl });
+    expect(await waitForStatus(repo, jobId, ['failed'])).toBe('failed');
+    expect(fakeYtDlp.download).toHaveBeenCalledTimes(1);
+    expect(resolveStream.mock.calls.length).toBeGreaterThan(1);
+    expect(repo.getJob(jobId)?.error).toContain('connection stalled');
+  });
+
+  itNeedsFfmpeg(
+    'a monitor finalize landing mid-recovery saves the recording instead of failing it',
+    { timeout: 90_000 },
+    async () => {
+      const outputDir = await mkdtemp(join(tmpdir(), 'rekordly-outage-'));
+      const { repo, recordings } = createRepo();
+      // Re-resolution stays unreachable; the monitor ends the stream while
+      // the recovery loop is waiting.
+      const resolveStream = vi.fn(async (job: RecordingJobRecord): Promise<StreamObject | null> => {
+        await service.finalizeRecording(job.id, 'stream-ended');
+        throw new Error('Request timed out');
+      });
+      const { service, fakeYtDlp } = createService({
+        repo,
+        outputDir,
+        resolveStream,
+        minMeaningfulCaptureSeconds: 0,
+      });
+      service.updateSettings({ retryDelay: 50 });
+      const fixtureBytes = fixturePath as string;
+      fakeYtDlp.download.mockImplementation(async (_jobId: string, _url: string, outputPath: string) => {
+        await copyFile(fixtureBytes, outputPath);
+        throw stallError();
+      });
+
+      const jobId = await service.startRecording({ ...baseStream, streamUrl: deadProxyUrl });
+      expect(await waitForStatus(repo, jobId, ['completed'])).toBe('completed');
+      // The partial captured before the stall became the library entry —
+      // NOT a failed salvage.
+      expect(recordings.size).toBe(1);
+      expect(repo.getJob(jobId)?.error ?? '').not.toContain('connection stalled');
+    },
+  );
+});

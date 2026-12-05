@@ -64,6 +64,8 @@ export function createService(options: {
   getDerivativeCrf?: () => number;
   /** ponytail: instant-end floor (0 disables — fixture-backed tests opt out). */
   minMeaningfulCaptureSeconds?: number;
+  /** ponytail: re-resolve recovery window (platform-outage patience). */
+  reResolveRecoveryWindowMs?: number;
   /**
    * Phase H: keep the service's own YtDlpService (real ffmpeg spawns) instead
    * of the fake. Only for stress/torture tests with a local origin.
@@ -83,6 +85,7 @@ export function createService(options: {
     getMinFreeBytes: options.getMinFreeBytes,
     getDerivativeCrf: options.getDerivativeCrf,
     minMeaningfulCaptureSeconds: options.minMeaningfulCaptureSeconds,
+    reResolveRecoveryWindowMs: options.reResolveRecoveryWindowMs,
   });
   class FakeYtDlp extends EventEmitter {
     download = vi.fn();

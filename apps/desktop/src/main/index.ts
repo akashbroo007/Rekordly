@@ -643,13 +643,33 @@ async function bootstrap(): Promise<void> {
 
       try {
         const status = await detection?.getLiveStatus(identifier);
-        if (status !== undefined && !status.isLive) return null;
+        // ponytail: a DEGRADED check (unknown: true — transport failure,
+        // challenge page) is NEITHER live NOR ended (see LiveStatus.unknown
+        // in the plugin SDK). Treating it as offline used to kill every
+        // mid-recording re-resolution during a site-wide slowdown —
+        // verified against chaturbate 2026-12-05: all requests timed out for
+        // ~22 min while the broadcast kept running, so each capture stall's
+        // re-resolve got null and the job failed instead of recovering.
+        // Only a DEFINITIVE offline answer may return null; anything else
+        // falls through to the extraction attempt.
+        if (status !== undefined && !status.isLive && status.unknown !== true) return null;
       } catch (err) {
         logger.warn({ jobId: job.id, err }, 'live check failed during resume — attempting extraction');
       }
       // ponytail: re-extractions must stay on the variant the user picked —
       // a resumed VR recording would otherwise come back as 2D.
-      return await extraction.extractStream(identifier, { streamType: job.streamType ?? undefined });
+      try {
+        return await extraction.extractStream(identifier, { streamType: job.streamType ?? undefined });
+      } catch (err) {
+        // ponytail: definitive negatives from the plugin (room gone, broadcast
+        // over) mean the stream is really gone — null lets the caller fail
+        // cleanly. Anything else (timeout, reset, challenge page) is
+        // transport-level: rethrow so the recording service's bounded
+        // recovery loop can keep retrying while the platform recovers.
+        const message = err instanceof Error ? err.message : String(err);
+        if (/\bnot live\b|\bnot found\b/i.test(message)) return null;
+        throw err;
+      }
     },
   });
 

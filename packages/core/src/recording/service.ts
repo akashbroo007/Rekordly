@@ -61,6 +61,20 @@ async function sleep(ms: number): Promise<void> {
  */
 const DEFAULT_MIN_MEANINGFUL_CAPTURE_SECONDS = 15;
 
+/**
+ * ponytail: how long a mid-recording re-resolve may keep retrying while the
+ * PLATFORM ITSELF is unreachable. Verified against chaturbate 2026-12-05:
+ * a site-wide slowdown timed out EVERY request for ~22 min while the
+ * broadcast kept running — the stall watchdog tore the capture down, the
+ * re-resolve's live check timed out, and the job failed instead of
+ * recovering. The capture is already dead at that point and only a fresh
+ * extraction can continue it, so waiting for the site to come back is the
+ * only way a long recording survives such a window. Bounded so a job can
+ * never park forever; the monitor's stream-ended finalize also breaks the
+ * wait early (see the finalizingJobs check in the wait loop).
+ */
+const RE_RESOLVE_RECOVERY_WINDOW_MS = 30 * 60_000;
+
 /** plan §10: progress snapshots are identical — no DB write needed. */
 function sameProgress(a: YtDlpProgress | null, b: YtDlpProgress): boolean {
   return (
@@ -115,6 +129,13 @@ export interface RecordingServiceOptions {
    * the default (15s).
    */
   minMeaningfulCaptureSeconds?: number;
+  /**
+   * ponytail: how long a mid-recording re-resolve may keep retrying while
+   * the platform itself is unreachable (see RE_RESOLVE_RECOVERY_WINDOW_MS).
+   * Injectable so tests can shrink the window; production uses the default
+   * (30 min).
+   */
+  reResolveRecoveryWindowMs?: number;
 }
 
 /** Explicit per-scheduler resource cost (plan §6) — estimates stay optional. */
@@ -255,6 +276,7 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
   private lastStartAt = 0;
   /** Instant-end floor (see the capture loop); 0 disables the check. */
   private readonly minCaptureSeconds: number;
+  private readonly reResolveRecoveryWindowMs: number;
 
   /** Default minimum gap between capture launches (plan §9). */
   static readonly START_GAP_MS = 2000;
@@ -281,6 +303,8 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
     this.getDerivativeCrf = options.getDerivativeCrf;
     this.minCaptureSeconds =
       options.minMeaningfulCaptureSeconds ?? DEFAULT_MIN_MEANINGFUL_CAPTURE_SECONDS;
+    this.reResolveRecoveryWindowMs =
+      options.reResolveRecoveryWindowMs ?? RE_RESOLVE_RECOVERY_WINDOW_MS;
     this.startGapMs = options.startGapMs ?? RecordingService.START_GAP_MS;
     this.admissionRetryMs = options.admissionRetryMs ?? RecordingService.ADMISSION_RETRY_MS;
     this.postQueue = new WorkQueue(1, this.logger);
@@ -984,11 +1008,16 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
           (await stat(job.filePath)).size > 0
         ) {
           // ponytail: crash recovery — the process died with the app, but a
-          // partial capture survived on disk. Park it in 'paused' (not
-          // 'failed') so Resume keeps working: continueIntoNewPart re-resolves
-          // the stream and appends into a numbered part, merging everything
-          // back into one file when the capture ends. If the broadcast is
-          // gone, resume fails gracefully with STREAM_OFFLINE and the partial
+          // partial capture survived on disk. Park it in 'paused' (not
+
+          // 'failed') so Resume keeps working: continueIntoNewPart re-resolves
+
+          // the stream and appends into a numbered part, merging everything
+
+          // back into one file when the capture ends. If the broadcast is
+
+          // gone, resume fails gracefully with STREAM_OFFLINE and the partial
+
           // stays salvageable.
           this.repo.updateJob(job.id, {
             status: 'paused',
@@ -1306,7 +1335,7 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
         // is the TOTAL for a segmented session (60s sliver guards the clamp).
         durationSeconds: partCapSeconds,
       };
-      for (let reResolveCount = 0; ; reResolveCount++) {
+      captureRetry: for (let reResolveCount = 0; ; reResolveCount++) {
         // ponytail: pause landed between generations — never spawn another
         // capture behind a 'paused' row. Throwing here sends the pipeline to
         // the pause-aware unwind below (same as a stopped downloader).
@@ -1398,17 +1427,61 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
           if (needsFreshUrl) {
             const resolver = this.resolveStream;
             if (resolver === undefined) throw error;
-            let fresh: StreamObject | null = null;
-            try {
-              fresh = await resolver(job);
-            } catch (resolveError) {
-              this.logger.warn({ jobId, error: resolveError }, 'stream re-resolution failed — keeping original failure');
+            // ponytail: a re-resolve that fails because the PLATFORM is
+            // unreachable (timeouts, resets — e.g. a site-wide slowdown)
+            // must NOT kill the recording: keep retrying the extraction for
+            // a bounded recovery window and continue the moment it answers.
+            // A clean null means the host's resolver got a DEFINITIVE
+            // offline answer (degraded/unknown checks are filtered there) —
+            // the broadcast is really gone, so the original capture error
+            // surfaces and the existing failed+salvage path runs unchanged.
+            const recoveryDeadlineMs = Date.now() + this.reResolveRecoveryWindowMs;
+            let recoveryAttempt = 0;
+            for (;;) {
+              let fresh: StreamObject | null = null;
+              let resolverError: unknown = null;
+              try {
+                fresh = await resolver(job);
+              } catch (resolveError) {
+                resolverError = resolveError;
+              }
+              if (fresh !== null) {
+                captureStream = fresh;
+                this.repo.updateJob(jobId, { streamUrl: fresh.streamUrl });
+                break;
+              }
+              if (resolverError === null) {
+                this.logger.warn(
+                  { jobId },
+                  'stream re-resolution: broadcast is definitively offline — keeping original failure',
+                );
+                throw error;
+              }
+              recoveryAttempt++;
+              this.logger.warn(
+                { jobId, attempt: recoveryAttempt, error: resolverError },
+                'stream re-resolution failed — platform unreachable, waiting for it to recover',
+              );
+              if (Date.now() >= recoveryDeadlineMs) {
+                this.logger.error(
+                  { jobId, recoveryAttempt },
+                  'stream re-resolution kept failing — recovery window exhausted, keeping original failure',
+                );
+                throw error;
+              }
+              await sleep(Math.min(30_000, computeBackoffMs(recoveryAttempt, this.settings.retryDelay)));
+              if (controller.signal.aborted || this.pausedJobs.has(jobId)) throw error;
+              // The monitor saw the stream end while we waited (downloader
+              // process is already gone — no graceful stop to wait for):
+              // hand the normal finalize path a synthetic `stopped` result
+              // so what was captured is saved, instead of failing the job
+              // with the stale capture error after the user was told
+              // "Stream ended — saving recording".
+              if (this.finalizingJobs.has(jobId)) {
+                downloadResult = { filePath: outputPath, duration: 0, stopped: true, durationCapReached: false };
+                break captureRetry;
+              }
             }
-            // ponytail: null/throw means genuinely offline — surface the ORIGINAL
-            // capture error so the existing failed+salvage path runs unchanged.
-            if (fresh === null) throw error;
-            captureStream = fresh;
-            this.repo.updateJob(jobId, { streamUrl: fresh.streamUrl });
           } else {
             this.logger.info(
               { jobId, failureClass, attempt: reResolveCount + 1 },
