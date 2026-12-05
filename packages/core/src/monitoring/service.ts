@@ -15,6 +15,18 @@ import { MonitoringQueue } from './queue';
 import { Scheduler } from './scheduler';
 import { BrowserPool } from './browser-pool';
 
+/**
+ * ponytail: hard ceiling for one live check. Plugins do their own timeouts,
+ * but hung sockets (silent connects/DNS stalls under a flaky network or VPN)
+ * never trip them — verified production incident: every monitor sat in
+ * `checking` for 11+ minutes while the network was down and NOTHING was
+ * checked in that window (a creator added mid-stall waited 10m41s for its
+ * first check). Past this the check is treated as degraded (unknown): the
+ * previous state is kept and the job re-enters rotation within a minute.
+ * Generous — slow browser-backed checks (Stripchat fallback) still fit.
+ */
+const DEFAULT_CHECK_TIMEOUT_MS = 90_000;
+
 export interface MonitoringServiceOptions {
   repo: MonitoringRepo;
   pluginManager: PluginManager;
@@ -22,6 +34,8 @@ export interface MonitoringServiceOptions {
   logger: Logger;
   baseIntervalMs?: number;
   maxConcurrent?: number;
+  /** ponytail: test hook — per-check hard ceiling (default 90s). */
+  checkTimeoutMs?: number;
 }
 
 /**
@@ -62,6 +76,7 @@ export class MonitoringService extends EventEmitter<MonitoringServiceEvents> {
   private readonly logger: Logger;
   /** Default poll interval for creators (from app settings). */
   private baseIntervalMs: number;
+  private readonly checkTimeoutMs: number;
   private running = false;
   private checkDurations: number[] = [];
   /** Monitor ids whose last definitive check was live (edge detection). */
@@ -80,6 +95,7 @@ export class MonitoringService extends EventEmitter<MonitoringServiceEvents> {
     this.notifications = options.notifications;
     this.logger = options.logger;
     this.baseIntervalMs = options.baseIntervalMs ?? 300_000;
+    this.checkTimeoutMs = options.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
 
     this.queue = new MonitoringQueue({
       maxRetries: 5,
@@ -317,8 +333,24 @@ export class MonitoringService extends EventEmitter<MonitoringServiceEvents> {
         });
       }
 
-      const result = await liveDetection.getLiveStatus(job.creatorId);
+      const pending = Promise.resolve(liveDetection.getLiveStatus(job.creatorId));
+      // ponytail: a hung plugin call must not wedge its monitor forever —
+      // race a degraded result against it (the loser's late rejection is
+      // swallowed so it can't become an unhandled rejection).
+      void pending.catch(() => undefined);
+      const result = await Promise.race([
+        pending,
+        new Promise<{ isLive: false; unknown: true; lastKnownLive?: boolean }>((resolve) =>
+          setTimeout(() => resolve({ isLive: false, unknown: true }), this.checkTimeoutMs),
+        ),
+      ]);
       const durationMs = Date.now() - startTime;
+      if (durationMs >= this.checkTimeoutMs) {
+        this.logger.warn(
+          { creatorId: job.creatorId, durationMs },
+          'monitoring check timed out — treated as degraded, retrying soon',
+        );
+      }
 
       // ponytail: a DEGRADED check (site unreachable, transport failure) is
       // neither live nor ended — the plugin says so via `unknown`. Treating

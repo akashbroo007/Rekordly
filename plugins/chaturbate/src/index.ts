@@ -503,9 +503,23 @@ const plugin: Plugin = {
             ctx?.logger.debug(`chaturbate: ${username} not found (404)`);
             return { isLive: false };
           }
+          if (res.status !== 200) {
+            // ponytail: 403/5xx = edge refusing us right now — neither live
+            // nor ended. A plain offline answer flipped LIVE creators to
+            // offline on every network blip (badge flapping + auto-record
+            // stop), so say `unknown` and let the host keep state + retry.
+            ctx?.logger.warn(`chaturbate: ${username} check degraded (HTTP ${res.status}) — host will retry`);
+            return { isLive: false, unknown: true };
+          }
           const roomData = extractRoomData(res.body);
-          const live = isLiveStatus(roomData?.room_status);
-          ctx?.logger.debug(`chaturbate: ${username} room_status=${roomData?.room_status} isLive=${live}`);
+          if (roomData === null || roomData.room_status === undefined) {
+            // ponytail: a 200 WITHOUT room data is a challenge/interstitial
+            // page, not a definitive room state — degraded, same as above.
+            ctx?.logger.warn(`chaturbate: ${username} check degraded (no room data) — host will retry`);
+            return { isLive: false, unknown: true };
+          }
+          const live = isLiveStatus(roomData.room_status);
+          ctx?.logger.debug(`chaturbate: ${username} room_status=${roomData.room_status} isLive=${live}`);
           if (!live) return { isLive: false };
           const masterUrl = extractMasterUrl(res.body);
           const streamUrl = masterUrl ? await resolveStreamUrl(masterUrl) : null;
@@ -516,8 +530,11 @@ const plugin: Plugin = {
             streamUrl: streamUrl ?? undefined,
           };
         } catch (e) {
-          ctx?.logger.debug(`chaturbate: ${username} check failed: ${e}`);
-          return { isLive: false };
+          // ponytail: transport failure (timeout, TLS reset, DNS) — degraded,
+          // NOT offline. The old plain-offline answer made the live badge flap
+          // off whenever the site blipped.
+          ctx?.logger.warn(`chaturbate: ${username} check degraded (site unreachable) — host will retry: ${e}`);
+          return { isLive: false, unknown: true };
         }
       },
     },

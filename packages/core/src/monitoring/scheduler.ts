@@ -22,6 +22,19 @@ export class Scheduler {
   private running = false;
   private paused = false;
   private startedAt = 0;
+  /**
+   * ponytail: ids of checks currently in flight. `due()` excludes `checking`
+   * jobs, so it cannot see in-flight work — without this counter every tick
+   * dispatched a FRESH batch on top of the still-running one (the cap was
+   * advisory only, one job could be checked by concurrent ticks). Worse: a
+   * burst of hung checks (silent network stall) moved every monitor into
+   * `checking` within ~25s, left `due()` permanently empty, and the whole
+   * monitor went inert until the network recovered (verified: zero checks
+   * for 11+ minutes; a creator added mid-stall waited 10m41s for its first
+   * check). Accounting in-flight checks keeps the cap real; the service's
+   * per-check timeout guarantees stuck checks release their slot.
+   */
+  private readonly inFlight = new Set<string>();
 
   constructor(
     private readonly queue: MonitoringQueue,
@@ -78,18 +91,26 @@ export class Scheduler {
   private async tick(): Promise<void> {
     if (this.paused) return;
 
-    const dueJobs = this.queue.due(this.options.maxConcurrent);
+    // Respect the concurrency cap ACROSS ticks: only the slots not already
+    // held by in-flight checks may be dispatched now.
+    const slots = this.options.maxConcurrent - this.inFlight.size;
+    if (slots <= 0) return;
+
+    const dueJobs = this.queue.due(slots);
     if (dueJobs.length === 0) return;
 
     this.logger.debug({ count: dueJobs.length }, 'dispatching monitoring checks');
 
     const promises = dueJobs.map(async (job) => {
+      this.inFlight.add(job.id);
       this.queue.updateState(job.id, 'checking');
       try {
         await this.callbacks.onCheckDue(job);
       } catch (error) {
         this.logger.error({ jobId: job.id, error }, 'monitoring check failed');
         this.queue.scheduleRetry(job.id);
+      } finally {
+        this.inFlight.delete(job.id);
       }
     });
 
