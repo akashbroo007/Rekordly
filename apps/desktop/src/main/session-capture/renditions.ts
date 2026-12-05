@@ -62,11 +62,10 @@ export interface PlaylistClassification {
 export async function classifyPlaylist(
   session: Session,
   url: string,
-  context?: { pageUrl?: string; cookies?: Array<{ name: string; value: string }> },
 ): Promise<PlaylistClassification | null> {
   try {
     const response = await session.fetch(url, {
-      headers: await probeHeaders(session, url, context),
+      headers: await probeHeaders(session, url),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     if (response.status !== 200) return null;
@@ -83,28 +82,18 @@ export async function classifyPlaylist(
 
 /**
  * Probe headers that mirror what the embedded player itself sends — cookies
- * from the partition (entitlement) plus the room page as Referer/Origin.
- * Anonymous probes of genuinely live rooms get 302'd to the /cpa/ ad VOD;
- * the player's context is what separates the show from the loop.
+ * from the partition (entitlement). NO Referer: Electron's network service
+ * cancels main-process requests that set a cross-origin Referer header
+ * ('invalid referrer'), and the CDN's entitlement rides on the signed pkey
+ * in the URL, not on the referer (verified by probe).
  */
-async function probeHeaders(
-  session: Session,
-  url: string,
-  context?: { pageUrl?: string; cookies?: Array<{ name: string; value: string }> },
-): Promise<Record<string, string>> {
+async function probeHeaders(session: Session, url: string): Promise<Record<string, string>> {
   const headers: Record<string, string> = { 'User-Agent': browserUserAgent() };
-  if (context?.pageUrl !== undefined && context.pageUrl !== '') {
-    headers['Referer'] = context.pageUrl;
-    try {
-      headers['Origin'] = new URL(context.pageUrl).origin;
-    } catch {
-      /* no origin — fine */
-    }
-  }
   try {
-    const cookies =
-      context?.cookies ??
-      (await session.cookies.get({ url: new URL(url).origin })).map((c) => ({ name: c.name, value: c.value }));
+    const cookies = (await session.cookies.get({ url: new URL(url).origin })).map((c) => ({
+      name: c.name,
+      value: c.value,
+    }));
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
     if (cookieHeader !== '') headers['Cookie'] = cookieHeader;
   } catch {
@@ -122,7 +111,6 @@ export class RenditionHarvester {
   constructor(
     private readonly session: Session,
     private readonly logger: Logger,
-    private readonly getProbeContext: () => { pageUrl?: string } = () => ({}),
   ) {}
 
   /** Parses + probes one playlist URL. Deduped per URL within the TTL. */
@@ -147,8 +135,7 @@ export class RenditionHarvester {
   }
 
   private async harvest(url: string): Promise<RenditionHarvest | null> {
-    const context = this.getProbeContext();
-    const body = await fetchPlaylist(this.session, url, context);
+    const body = await fetchPlaylist(this.session, url);
     if (body === null) return null;
 
     const seen: string[] = [];
@@ -220,7 +207,7 @@ export class RenditionHarvester {
     let probed = 0;
     let allAdvert = true;
     for (const candidate of ranked) {
-      const classification = await classifyPlaylist(this.session, candidate.url, context);
+      const classification = await classifyPlaylist(this.session, candidate.url);
       if (classification === null) continue;
       probed++;
       if (classification.live) {
@@ -256,15 +243,11 @@ export class RenditionHarvester {
 }
 
 /** GET a playlist body through the partition (cookies ride along). */
-async function fetchPlaylist(
-  session: Session,
-  url: string,
-  context?: { pageUrl?: string },
-): Promise<string | null> {
+async function fetchPlaylist(session: Session, url: string): Promise<string | null> {
   try {
     // ses.fetch runs on the partition's own cookie jar and network stack.
     const response = await session.fetch(url, {
-      headers: await probeHeaders(session, url, context),
+      headers: await probeHeaders(session, url),
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
     });
     if (response.status !== 200) return null;

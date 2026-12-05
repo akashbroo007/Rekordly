@@ -31,15 +31,28 @@ export interface FinalizeResult {
   recordingIds: string[];
 }
 
+/**
+ * Returns null when the session recorded nothing usable (zero-byte parts,
+ * nothing written) — a normal outcome for an arm that never captured, not
+ * an error.
+ */
 export async function finalizeSession(
   deps: FinalizeDeps,
   sessionDir: string,
   sidecar: CaptureSidecar,
   baseName: string,
-): Promise<FinalizeResult> {
-  const parts = sidecar.parts.filter((p) => existsSync(p.file));
+): Promise<FinalizeResult | null> {
+  const parts = sidecar.parts.filter((p) => {
+    if (!existsSync(p.file)) return false;
+    try {
+      return statSync(p.file).size > 0;
+    } catch {
+      return false;
+    }
+  });
   if (parts.length === 0) {
-    throw new Error('No recoverable part files for this session');
+    deps.logger.info({ creator: sidecar.creator }, 'session captured nothing — skipping library import');
+    return null;
   }
 
   // Remux every part to player-friendly mp4 (faststart). mkv parts get a
@@ -110,8 +123,8 @@ export async function recoverOrphanedSessions(
         .map((f) => ({ file: join(dir, f), rung: /\.mkv$/i.test(f) ? ('R1' as const) : ('R6' as const) }));
       sidecar.parts = parts;
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      await finalizeSession(deps, dir, sidecar, `recovered_${entry.name}_${stamp}`);
-      recovered++;
+      const result = await finalizeSession(deps, dir, sidecar, `recovered_${entry.name}_${stamp}`);
+      if (result !== null) recovered++;
     } catch (err) {
       deps.logger.warn({ dir: entry.name, err }, 'orphan recovery failed for one session');
     }

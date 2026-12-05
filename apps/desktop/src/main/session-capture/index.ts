@@ -451,7 +451,6 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
 
     // Arm: make sure the room page is running in the view (detached is fine).
     this.interceptor.forget();
-    this.interceptor.setProbePageUrl(target.roomUrl);
     const sinceArm = Date.now();
     await this.view.loadRoom(target.roomUrl, false);
 
@@ -483,7 +482,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
           } else if (found.url !== lastVerifiedUrl) {
             // Verify live-ness ourselves — the harvest may not have caught up
             // yet (session cookies + room referer ride on the probe).
-            const classification = await classifyPlaylist(this.view.getSession(), found.url, { pageUrl: target.roomUrl });
+            const classification = await classifyPlaylist(this.view.getSession(), found.url);
             lastVerifiedUrl = found.url;
             if (classification === null) {
               // Probe failed (network) — do not punish our own fetch; the
@@ -642,7 +641,7 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
         return found !== null ? { url: found.url, host: found.host } : null;
       },
       verifyLiveManifest: async (url) => {
-        const classification = await classifyPlaylist(this.view.getSession(), url, { pageUrl: target.roomUrl });
+        const classification = await classifyPlaylist(this.view.getSession(), url);
         // A fetch failure must not block a capture — only a DEFINITIVE ad/VOD
         // body refuses. (The ad always answers 200 with a classifiable body.)
         if (classification === null) return true;
@@ -783,17 +782,23 @@ export class SessionCaptureService extends EventEmitter<{ event: [SessionCapture
     }
     sidecar.durationSeconds = session.elapsedSeconds;
     try {
-      await finalizeSession(
+      const result = await finalizeSession(
         { logger: this.deps.logger, recordingRepo: this.deps.recordingRepo, ffmpeg: this.deps.ffmpeg },
         partsDir,
         sidecar,
         baseName,
       );
-      this.deps.notifications.send({
-        level: 'info',
-        title: 'Session capture saved',
-        message: `${sidecar.creator} — saved to the Library (${sidecar.rungHistory.map((h) => h.rung).join('→')}).`,
-      });
+      if (result === null) {
+        // Zero usable parts — an arm that never captured. Normal, quiet.
+        this.deps.logger.info({ creator: sidecar.creator, reason }, 'capture stopped with nothing recorded');
+        this.emitEvent('failed', { targetId: targetId ?? '', message: 'Stopped — nothing was recorded this session.' });
+      } else {
+        this.deps.notifications.send({
+          level: 'info',
+          title: 'Session capture saved',
+          message: `${sidecar.creator} — saved to the Library (${sidecar.rungHistory.map((h) => h.rung).join('→')}).`,
+        });
+      }
     } catch (err) {
       this.deps.logger.error({ err }, 'session capture finalize failed');
       this.deps.notifications.send({

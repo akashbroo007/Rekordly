@@ -53,8 +53,6 @@ export class ManifestInterceptor {
   private readonly harvesters = new Map<string, RenditionHarvester>();
   private readonly harvests = new Map<string, RenditionHarvest | null>();
   private readonly debuggedTargets = new WeakSet<WebContents>();
-  /** Room page used as Referer/Origin for probe requests (set at arm time). */
-  private probePageUrl: string | undefined;
   /** Newest LIVE harvest per host — a live result must never be shadowed by a later ad-variant harvest. */
   private readonly liveHarvests = new Map<string, { url: string; at: number; blurred: boolean; seen: string[] }>();
 
@@ -137,11 +135,6 @@ export class ManifestInterceptor {
     }
   }
 
-  /** Referer/Origin the harvest probes should present (the room page). */
-  setProbePageUrl(url: string | undefined): void {
-    this.probePageUrl = url;
-  }
-
   /** Central recording point: newest-wins + capture.log + rendition harvest. */
   record(url: string, contentType: string | null, source: ObservedManifest['source']): void {
     let host: string;
@@ -159,7 +152,7 @@ export class ManifestInterceptor {
     // BUG 3: harvest renditions from every intercepted playlist.
     let harvester = this.harvesters.get(host);
     if (harvester === undefined) {
-      harvester = new RenditionHarvester(this.session, this.logger, () => ({ pageUrl: this.probePageUrl }));
+      harvester = new RenditionHarvester(this.session, this.logger);
       this.harvesters.set(host, harvester);
     }
     const harvesterRef = harvester;
