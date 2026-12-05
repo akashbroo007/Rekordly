@@ -6,9 +6,13 @@ import type { Logger } from '@rekordly/shared';
  *
  * On every intercepted playlist body:
  *  1. parse `#EXT-X-RENDITION-REPORT:URI=…`
- *  2. probe each candidate and rank: highest resolution with no `_blurred`,
- *     then highest `_blurred`, then bare `<id>.m3u8` substitution
- *  3. copy the best that returns 200
+ *  2. build the candidate ladder — report URIs, STREAM-INF variants,
+ *     resolution substitutions, and (for blurred URLs) their UNBLURRED
+ *     counterparts at every height. The intercepted URL itself competes as
+ *     a candidate. Rank: highest non-blurred first, then highest blurred —
+ *     so an entitled session upgrades to the real feed automatically while
+ *     an unentitled one falls back to the blurred preview.
+ *  3. copy the best that classifies LIVE
  *  4. the report URI is used VERBATIM — it deliberately omits
  *     `*HLS*msn`/`_HLS_part` continuation params
  *  5. when the query is lost, recover `pkey` from
@@ -168,28 +172,50 @@ export class RenditionHarvester {
       });
     }
 
-    // 3b. bare `<id>.m3u8` substitution — group/party masters name their
-    // source variant BARE (no `NNNp` token), so generate ladder candidates
-    // from a bare URL the other direction too.
+    // 3b. substitution ladders.
+    //  - from a resolution-token URL: every other ladder height (blurred stays
+    //    blurred, since the `_blurred` suffix follows the res token)
+    //  - from a bare `<id>.m3u8` URL: `<id>_<height>p.m3u8` (group/party
+    //    masters name their source variant BARE)
+    //  - from a blurred URL ALSO its UNBLURRED counterparts at every height:
+    //    entitlement (a ticket, an opened show) is session-specific and only
+    //    a live probe can tell — if any unblurred tier answers, the ranking
+    //    (non-blurred first) upgrades the surface automatically; when they
+    //    403/404, the blurred preview is the honest fallback.
     const currentRes = resolutionFromUri(url);
+    const isBlurredUrl = url.includes('_blurred');
+    const pushCandidate = (candidateUrl: string, resolution: number | null): void => {
+      if (candidateUrl === url || seen.includes(candidateUrl)) return;
+      seen.push(candidateUrl);
+      candidates.push({
+        url: candidateUrl,
+        resolution,
+        blurred: candidateUrl.includes('_blurred'),
+        source: 'substitution',
+      });
+    };
     if (currentRes !== null) {
       for (const height of RESOLUTION_LADDER) {
-        if (height === currentRes) continue;
-        const substituted = url.replace(/(\d{3,4})p/, `${height}p`);
-        if (substituted !== url) {
-          seen.push(substituted);
-          candidates.push({ url: substituted, resolution: height, blurred: substituted.includes('_blurred'), source: 'substitution' });
+        if (height !== currentRes) pushCandidate(url.replace(/(\d{3,4})p/, `${height}p`), height);
+      }
+      if (isBlurredUrl) {
+        const unblurred = url.replace('_blurred', '');
+        for (const height of RESOLUTION_LADDER) {
+          pushCandidate(unblurred.replace(/(\d{3,4})p/, `${height}p`), height);
         }
       }
-    } else if (/(^|\/)(\d+)\.m3u8/.test(url)) {
+    } else if (/(^|\/)\d+\.m3u8/.test(url)) {
       for (const height of RESOLUTION_LADDER) {
-        const substituted = url.replace(/\.m3u8/, `_${height}p.m3u8`);
-        if (substituted !== url) {
-          seen.push(substituted);
-          candidates.push({ url: substituted, resolution: height, blurred: substituted.includes('_blurred'), source: 'substitution' });
-        }
+        pushCandidate(url.replace(/\.m3u8/, `_${height}p.m3u8`), height);
       }
     }
+
+    // The intercepted URL itself competes as a candidate (source
+    // 'playlist'): media playlists often carry no RENDITION-REPORT lines
+    // (stripchat's blurred preview has none) — and a blurred URL ranks
+    // below its unblurred counterparts, so the probe order IS the upgrade
+    // order: unblurred ladder first, blurred preview last.
+    candidates.push({ url, resolution: currentRes, blurred: isBlurredUrl, source: 'playlist' });
 
     // 2. rank: highest non-blurred, then highest blurred. Probes settle ties.
     const ranked = candidates.sort((a, b) => {
@@ -199,42 +225,25 @@ export class RenditionHarvester {
       return rb - ra;
     });
 
-    // 3. copy the best LIVE candidate — a 200 alone is not enough: the promo
-    // ad VOD answers 200 through the same rendition URLs. Reject advert/VOD
-    // bodies (this is the dummy-video fix).
+    // 3. probe in rank order and copy the best LIVE one — a 200 alone is not
+    // enough: the promo ad VOD answers 200 through the same rendition URLs.
+    // Reject advert/VOD bodies (this is the dummy-video fix).
+    let chosenUrl: string | null = null;
     let chosen: RenditionCandidate | null = null;
     let probed = 0;
     let allAdvert = true;
-
-    // 3a. the intercepted playlist ITSELF is a candidate: media playlists
-    // often carry no RENDITION-REPORT lines (stripchat's blurred preview
-    // has none) and their substitutions may all 404 — yet the URL itself
-    // is the live surface. Classify it first.
-    const selfClassification = await classifyPlaylist(this.session, url);
-    if (selfClassification !== null) {
+    for (const candidate of ranked) {
+      const classification = await classifyPlaylist(this.session, candidate.url);
+      if (classification === null) continue;
       probed++;
-      if (selfClassification.live) {
-        chosen = { url, resolution: currentRes, blurred: url.includes('_blurred'), source: 'playlist' };
+      if (classification.live) {
+        chosen = candidate;
+        chosenUrl = candidate.url;
         allAdvert = false;
-      } else if (!selfClassification.advert && !selfClassification.vod) {
-        allAdvert = false;
+        break;
       }
+      if (!classification.advert && !classification.vod) allAdvert = false;
     }
-
-    if (chosen === null) {
-      for (const candidate of ranked) {
-        const classification = await classifyPlaylist(this.session, candidate.url);
-        if (classification === null) continue;
-        probed++;
-        if (classification.live) {
-          chosen = candidate;
-          allAdvert = false;
-          break;
-        }
-        if (!classification.advert && !classification.vod) allAdvert = false;
-      }
-    }
-    let chosenUrl = chosen?.url ?? null;
 
     // 5. pkey recovery when the query is lost.
     const pkey = extractPkey(body);
