@@ -15,10 +15,18 @@ import type {
 import * as https from 'https';
 import * as http from 'http';
 import manifest from '../manifest.json';
+import { HlsMuxProxy } from './hls-mux-proxy';
+import { ProxyRegistry } from '@rekordly/plugin-sdk';
 
 const status: PluginStatus = { state: 'installed' };
 
 let ctx: PluginContext | null = null;
+
+// ponytail: one local mux proxy per creator — extractStream replaces its own
+// entry and the idle watchdog reaps dead ones. Cap never counts them (they
+// hold no browser) but a hard ceiling still bounds runaway extraction loops.
+const MAX_ACTIVE_PROXIES = 2;
+const activeProxies = new ProxyRegistry<HlsMuxProxy>(MAX_ACTIVE_PROXIES);
 
 const BASE = 'https://www.cht.xxx';
 const UA =
@@ -228,12 +236,22 @@ function extractMasterUrl(html: string): string | null {
   return hlsMatch?.[1] ?? null;
 }
 
-// ponytail: master m3u8 (LLHLS with opaque token) doesn't work in VLC/players.
-// Fetch it to get variant chunklist URLs (with CDN session param), return best quality.
-async function resolveVariantUrl(masterUrl: string): Promise<string> {
+// ponytail: Chaturbate's LLHLS master splits audio into separate
+// EXT-X-MEDIA renditions — every video chunklist carries VIDEO ONLY, so
+// collapsing to the best variant recorded silent files. When the master
+// declares an AUDIO group, hand the MASTER URL to consumers: ffmpeg's HLS
+// demuxer and hls.js both resolve the AUDIO= rendition automatically. Only
+// collapse to the best-bandwidth variant when the playlist is self-contained
+// (legacy muxed variants that carry audio inline).
+async function resolveStreamUrl(masterUrl: string): Promise<string> {
   const res = await httpGet(masterUrl);
   if (res.status !== 200 || !res.body) {
     ctx?.logger.debug(`chaturbate: failed to fetch master m3u8 (${res.status}), using master URL`);
+    return masterUrl;
+  }
+
+  if (/EXT-X-MEDIA:TYPE=AUDIO/.test(res.body)) {
+    ctx?.logger.debug('chaturbate: master has separate audio rendition, returning master URL');
     return masterUrl;
   }
 
@@ -490,7 +508,7 @@ const plugin: Plugin = {
           ctx?.logger.debug(`chaturbate: ${username} room_status=${roomData?.room_status} isLive=${live}`);
           if (!live) return { isLive: false };
           const masterUrl = extractMasterUrl(res.body);
-          const streamUrl = masterUrl ? await resolveVariantUrl(masterUrl) : null;
+          const streamUrl = masterUrl ? await resolveStreamUrl(masterUrl) : null;
           return {
             isLive: true,
             title: roomData?.subject ?? roomData?.room_title ?? `${username} is live`,
@@ -514,8 +532,6 @@ const plugin: Plugin = {
         if (!isLiveStatus(roomData?.room_status)) throw new Error(`${username} is not live`);
         const masterUrl = extractMasterUrl(res.body);
         if (!masterUrl) throw new Error(`Could not extract stream URL for ${username}`);
-        const streamUrl = await resolveVariantUrl(masterUrl);
-        ctx?.logger.debug(`chaturbate: stream extracted for ${username}: ${streamUrl.substring(0, 80)}...`);
 
         const cookies = Object.entries(cookieJar).map(([name, value]) => ({
           name,
@@ -524,6 +540,46 @@ const plugin: Plugin = {
           path: '/',
           secure: true,
         }));
+
+        // ponytail: the master's video variants carry NO audio (separate
+        // EXT-X-MEDIA renditions) and the master URL 403s for ffmpeg itself
+        // (browser-fingerprinted edge). A local mux proxy fetches the master
+        // via Node and serves a synthesized master (video variant + audio
+        // rendition) the recorder CAN consume.
+        let streamUrl: string;
+        const modelKey = username.toLowerCase();
+        const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+        const proxy = new HlsMuxProxy(masterUrl, {
+          'User-Agent': getUserAgent(),
+          Referer: `${BASE}/${username}/`,
+          Origin: BASE,
+          Accept: '*/*',
+          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+        }, {
+          logger: ctx ? { debug: (m: string) => ctx?.logger.debug(m) } : undefined,
+          onIdleStop: () => {
+            activeProxies.delete(modelKey);
+          },
+        });
+        let started = false;
+        try {
+          await proxy.start();
+          started = true;
+        } catch (e) {
+          ctx?.logger.warn(`chaturbate: hls mux proxy failed to start: ${e}`);
+          void proxy.stop().catch(() => undefined);
+        }
+        if (started) {
+          for (const evicted of activeProxies.set(modelKey, proxy)) {
+            ctx?.logger.debug(`chaturbate: stopping replaced/evicted proxy for ${evicted.key}`);
+            void evicted.proxy.stop().catch(() => undefined);
+          }
+          streamUrl = proxy.url;
+        } else {
+          // Legacy fallback: best video-only variant — records silent but records.
+          streamUrl = await resolveStreamUrl(masterUrl);
+        }
+        ctx?.logger.debug(`chaturbate: stream extracted for ${username}: ${streamUrl.substring(0, 80)}...`);
 
         return {
           creatorId: `chaturbate:${username}`,
@@ -622,6 +678,9 @@ const plugin: Plugin = {
   },
 
   async cleanup(): Promise<void> {
+    for (const { proxy } of activeProxies.clear()) {
+      await proxy.stop().catch(() => undefined);
+    }
     status.state = 'installed';
     ctx = null;
   },
