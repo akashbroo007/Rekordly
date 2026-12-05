@@ -376,6 +376,21 @@ function parseSearchResults(html: string): CreatorInfo[] {
   return creators;
 }
 
+// ponytail: identifiers may arrive as a full profile URL (bulk import, older
+// app builds). Extract the room slug from whatever form we get.
+function extractUsername(identifier: string): string {
+  const raw = identifier.replace(/^chaturbate:/, '').trim();
+  if (/^https?:\/\//i.test(raw)) {
+    try {
+      const seg = new URL(raw).pathname.split('/').filter(Boolean)[0];
+      if (seg) return seg;
+    } catch {
+      /* keep raw */
+    }
+  }
+  return raw;
+}
+
 const plugin: Plugin = {
   manifest,
 
@@ -445,7 +460,7 @@ const plugin: Plugin = {
         }
       },
       async getCreator(identifier): Promise<CreatorInfo | null> {
-        const username = identifier.replace(/^chaturbate:/, '');
+        const username = extractUsername(identifier);
         try {
           const res = await httpGet(`${BASE}/${username}/`);
           if (res.status === 404) return null;
@@ -462,7 +477,7 @@ const plugin: Plugin = {
 
     liveDetection: {
       async getLiveStatus(identifier): Promise<LiveStatus> {
-        const username = identifier.replace(/^chaturbate:/, '');
+        const username = extractUsername(identifier);
         ctx?.logger.debug(`chaturbate: checking live status for ${username}`);
         try {
           const res = await httpGet(`${BASE}/${username}/`);
@@ -491,7 +506,7 @@ const plugin: Plugin = {
 
     streamExtraction: {
       async extractStream(identifier): Promise<StreamObject> {
-        const username = identifier.replace(/^chaturbate:/, '');
+        const username = extractUsername(identifier);
         ctx?.logger.debug(`chaturbate: extracting stream for ${username}`);
         const res = await httpGet(`${BASE}/${username}/`);
         if (res.status === 404) throw new Error(`Room ${username} not found`);
@@ -559,7 +574,7 @@ const plugin: Plugin = {
 
     metadata: {
       async getCreatorMetadata(identifier): Promise<CreatorMetadata> {
-        const username = identifier.replace(/^chaturbate:/, '');
+        const username = extractUsername(identifier);
         try {
           const res = await httpGet(`${BASE}/${username}/`);
           const roomData = extractRoomData(res.body);

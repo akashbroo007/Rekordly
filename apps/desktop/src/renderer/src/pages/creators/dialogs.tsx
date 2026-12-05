@@ -92,6 +92,18 @@ export function normalizeExternalId(pluginId: string, raw: string): string {
     }
     return value.toLowerCase().replace(/^@/, '');
   }
+  // Generic fallback for every other plugin: extract the first path segment
+  // from a pasted profile URL (e.g. https://www.cht.xxx/blissdilley/ ->
+  // blissdilley). Without this the full URL was saved as the identifier and
+  // every plugin lookup/live-check against it failed.
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const seg = new URL(value).pathname.split('/').filter(Boolean)[0];
+      if (seg) return decodeURIComponent(seg).replace(/^@/, '');
+    } catch {
+      /* fall through to raw value */
+    }
+  }
   return value;
 }
 
