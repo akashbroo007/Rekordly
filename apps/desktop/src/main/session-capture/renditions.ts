@@ -202,22 +202,39 @@ export class RenditionHarvester {
     // 3. copy the best LIVE candidate — a 200 alone is not enough: the promo
     // ad VOD answers 200 through the same rendition URLs. Reject advert/VOD
     // bodies (this is the dummy-video fix).
-    let chosenUrl: string | null = null;
     let chosen: RenditionCandidate | null = null;
     let probed = 0;
     let allAdvert = true;
-    for (const candidate of ranked) {
-      const classification = await classifyPlaylist(this.session, candidate.url);
-      if (classification === null) continue;
+
+    // 3a. the intercepted playlist ITSELF is a candidate: media playlists
+    // often carry no RENDITION-REPORT lines (stripchat's blurred preview
+    // has none) and their substitutions may all 404 — yet the URL itself
+    // is the live surface. Classify it first.
+    const selfClassification = await classifyPlaylist(this.session, url);
+    if (selfClassification !== null) {
       probed++;
-      if (classification.live) {
-        chosen = candidate;
-        chosenUrl = candidate.url;
+      if (selfClassification.live) {
+        chosen = { url, resolution: currentRes, blurred: url.includes('_blurred'), source: 'playlist' };
         allAdvert = false;
-        break;
+      } else if (!selfClassification.advert && !selfClassification.vod) {
+        allAdvert = false;
       }
-      if (!classification.advert && !classification.vod) allAdvert = false;
     }
+
+    if (chosen === null) {
+      for (const candidate of ranked) {
+        const classification = await classifyPlaylist(this.session, candidate.url);
+        if (classification === null) continue;
+        probed++;
+        if (classification.live) {
+          chosen = candidate;
+          allAdvert = false;
+          break;
+        }
+        if (!classification.advert && !classification.vod) allAdvert = false;
+      }
+    }
+    let chosenUrl = chosen?.url ?? null;
 
     // 5. pkey recovery when the query is lost.
     const pkey = extractPkey(body);

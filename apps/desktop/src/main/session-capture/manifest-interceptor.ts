@@ -183,12 +183,27 @@ export class ManifestInterceptor {
   private pick(host?: string): { url: string; host: string; at: number; blurred: boolean; seen: string[]; advertOnly: boolean } | null {
     const raw: ObservedManifest | null =
       host !== undefined ? (this.newestByHost.get(host) ?? null) : this.newest;
+    // Harvest state is PER-URL-HOST: a verdict for the edge-hls master host
+    // (all-advert, since the master only lists unblurred variants) must never
+    // leak onto the media-hls host whose blurred media playlist is live.
+    const rawHost = raw?.host;
     const harvest: RenditionHarvest | null =
       host !== undefined
         ? (this.harvests.get(host) ?? null)
-        : ([...this.harvests.values()].find((h) => h !== null) ?? null);
-    const live: { url: string; at: number; blurred: boolean; seen: string[] } | undefined =
-      host !== undefined ? this.liveHarvests.get(host) : [...this.liveHarvests.values()].sort((a, b) => b.at - a.at)[0];
+        : rawHost !== undefined
+          ? (this.harvests.get(rawHost) ?? null)
+          : null;
+    let live: { url: string; at: number; blurred: boolean; seen: string[] } | undefined;
+    if (host !== undefined) {
+      live = this.liveHarvests.get(host);
+    } else {
+      live = rawHost !== undefined ? this.liveHarvests.get(rawHost) : undefined;
+      if (live === undefined) {
+        // No live harvest for the newest URL's host — any fresh live surface
+        // anywhere is still a valid ladder answer.
+        live = [...this.liveHarvests.values()].sort((a, b) => b.at - a.at)[0];
+      }
+    }
 
     // A LIVE harvest outranks everything — a later ad-variant harvest must
     // never shadow a real feed that was verified moments ago.
@@ -209,8 +224,9 @@ export class ManifestInterceptor {
         at: raw.at,
         blurred: false,
         seen: harvest?.seen ?? [],
-        // The harvest saw candidates but chose none live — the CDN is serving
-        // the promo loop through every rendition URL (dummy-video case).
+        // The harvest for THIS url's host saw candidates but chose none live —
+        // the CDN is serving the promo loop through every rendition URL
+        // (dummy-video case). A verdict from another host must not leak here.
         advertOnly: harvest?.advertOnly ?? false,
       };
     }
