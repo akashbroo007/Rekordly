@@ -2,6 +2,14 @@
 
 All notable changes to the Rekordly desktop app. Versions follow the GitHub release tags (`v<version>`); the release notes for each tag are extracted from the matching section below.
 
+## 1.1.3
+
+### Fixed
+
+- **Chaturbate recordings had no sound.** Chaturbate's LLHLS splits audio into separate renditions — every video playlist carries video only, and the recorder was fed one of those video-only playlists. The plugin now fetches the real master playlist (which only browser-fingerprinted clients can reach — ffmpeg gets 403 on it) and serves a synthesized master (video variant + matching audio rendition) through a tiny local proxy; ffmpeg then records and muxes both streams. The in-app player gets audio too. *(#2)*
+- **Pasting a profile URL when adding a creator broke live detection.** Only YouTube and Twitch had URL-cleaning; every other platform saved the whole URL (e.g. `https://www.cht.xxx/blissdilley/`) as the creator ID, so every profile lookup and live check hit a junk URL — "No profile found" and permanently offline. URLs are now cleaned to the username for all platforms, and the Chaturbate plugin also accepts URL-shaped identifiers (existing creators self-heal, no re-add needed).
+- **Live status flapped / stalled.** Two monitoring fixes: the scheduler now counts in-flight checks against its concurrency cap (a burst of hung checks used to move every monitor into "checking" and stall the whole monitor for 10+ minutes — a creator added mid-stall waited 10m41s for its first check), and every live check has a 90s hard ceiling after which it's treated as degraded instead of wedging the queue forever. Chaturbate checks now report "unreachable" (unknown) instead of offline on transport errors and challenge pages, so a network blip no longer flips a live creator to offline.
+
 ## 1.1.2
 
 ### Fixed
