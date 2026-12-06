@@ -24,6 +24,11 @@ import type {
 import type { RecordingRepo, RecordingJobRecord, RecordingRecord } from '@rekordly/database';
 import type { NotificationService } from '../services/notification-service';
 import { YtDlpService, isPidAliveAsync, listRecorderProcessesAsync, parseQualityHeight } from './yt-dlp';
+
+/** ponytail: wall seconds allowed beyond the requested duration before the
+ * last-resort cap fires — matches the downloader safety net (see yt-dlp.ts).
+ * The cap itself is media-based so throttled CDNs take longer in wall time. */
+const DEFAULT_DURATION_WALL_SLACK_SECONDS = 1800;
 import type { YtDlpProgress } from './yt-dlp';
 import { isDirectHlsUrl, requiresLiveTranscode } from './backend';
 import { WorkQueue } from './post-queue';
@@ -1285,6 +1290,13 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
             : segmentCapSeconds
           : remainingSessionSeconds;
 
+      // ponytail: REMAINING media budget for the CAP EACH generation may
+      // burn — the duration cap is media-based, so a frozen/throttled window
+      // must NOT shorten the saved video: whatever media the failed
+      // generation produced is subtracted and the next generation records
+      // the rest (see the budget update in the retry loop below).
+      let partBudgetLeftSeconds: number | undefined = partCapSeconds;
+
       // ponytail: service-level cap watchdog — guarantees a time-capped
       // recording stops even if the downloader-level timer was never armed
       // (e.g. no parseable progress lines, or an ffmpeg that ignores 'q').
@@ -1296,7 +1308,14 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
       if (partCapSeconds !== undefined) {
         const watchdog = setTimeout(
           () => void this.finalizeRecording(jobId, 'duration-limit-reached'),
-          partCapSeconds * 1000 + 15_000,
+          // ponytail: the duration cap is MEDIA-based (a throttled CDN serves
+          // fewer media minutes per wall minute), so the wall ceiling must
+          // allow the same(+) slack the downloader safety net uses — a wall
+          // ceiling at +15s used to cut a requested 15-minute recording to
+          // whatever the CD served in those 15 wall minutes (chaturbate
+          // 2026-12-06). Genuine ending and stall recovery still stop it
+          // early; this is only the last-resort guarantee.
+          partCapSeconds * 1000 + DEFAULT_DURATION_WALL_SLACK_SECONDS * 1000,
         );
         watchdog.unref?.();
       }
@@ -1333,7 +1352,7 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
         // ponytail: the effective per-part cap computed above — the segment
         // length clamped to the remaining stop-after budget. `durationMinutes`
         // is the TOTAL for a segmented session (60s sliver guards the clamp).
-        durationSeconds: partCapSeconds,
+        durationSeconds: partBudgetLeftSeconds,
       };
       captureRetry: for (let reResolveCount = 0; ; reResolveCount++) {
         // ponytail: pause landed between generations — never spawn another
@@ -1494,6 +1513,23 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
           // merge, so it is discarded instead of preserved as a part. Readable
           // partials (clean error exits, yt-dlp .part TS files) are kept.
           const partial = await this.resolveDownloadedFile(outputPath);
+          // ponytail: carry the REMAINING media budget into the next
+          // generation — whatever the failed/throttled generation DID record
+          // counts toward the user's requested length (probed BEFORE the
+          // partial is renamed, while the file still exists under this name).
+          if (partial !== null && partBudgetLeftSeconds !== undefined) {
+            const burnedMedia = await this.capturedDurationSeconds(partial);
+            if (burnedMedia > 0) {
+              partBudgetLeftSeconds = Math.max(60, Math.round(partBudgetLeftSeconds - burnedMedia));
+              // ponytail: downloadOptions captured the initial budget by
+              // value — carry the updated remaining budget explicitly.
+              downloadOptions.durationSeconds = partBudgetLeftSeconds;
+              this.logger.info(
+                { jobId, burnedMedia: Math.round(burnedMedia), partBudgetLeftSeconds },
+                'media budget carried into the next capture generation',
+              );
+            }
+          }
           if (
             partial !== null &&
             !/\.part\d+\.mp4$/i.test(partial) &&

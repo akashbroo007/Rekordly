@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildDirectFfmpegArgs, buildFormatSelector } from './yt-dlp';
+import { buildDirectFfmpegArgs, buildFormatSelector, parseFfmpegTimeSeconds } from './yt-dlp';
 
 const FORBIDDEN_LIVE = ['-vf', 'libx264', 'libx265', 'libvpx', '-c:v ', 'scale='];
 
@@ -92,5 +92,20 @@ describe('copy-only gate (plan §7)', () => {
     const args = buildDirectFfmpegArgs('https://example.com/live.m3u8', '/tmp/out.mp4', {});
     expect(args).not.toContain('-http_proxy');
     expect(args).not.toContain('-proxy');
+  });
+});
+
+describe('ffmpeg time= parsing (media-based duration cap)', () => {
+  it.each([
+    ['00:07:27.27', 447.27],
+    ['01:00:00', 3600],
+    ['59.9', 59.9],
+    ['12:34', 754],
+  ])('parses %s to %i seconds', (raw, expected) => {
+    expect(parseFfmpegTimeSeconds(raw)).toBeCloseTo(expected, 2);
+  });
+
+  it.each(['N/A', '', '-577014:32:22.77', 'abc:x:y', '12:x'])('collapses garbage %s to 0', (raw) => {
+    expect(parseFfmpegTimeSeconds(raw)).toBe(0);
   });
 });

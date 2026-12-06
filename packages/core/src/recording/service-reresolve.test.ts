@@ -487,3 +487,81 @@ describe('RecordingService platform-outage recovery during re-resolve', () => {
     },
   );
 });
+
+// ponytail (chaturbate 2026-12-06 incident): a degraded CDN kept serving at
+// ~half realtime, and the WALL-based duration cap cut a requested 15-minute
+// recording to a 7-minute file. The cap is now MEDIA-based and each
+// restarted generation carries the REMAINING media budget.
+describe('RecordingService media-based duration cap', () => {
+  itNeedsFfmpeg(
+    'a restarted generation continues the remaining media budget, not the full per-part cap',
+    { timeout: 90_000 },
+    async () => {
+      const outputDir = await mkdtemp(join(tmpdir(), 'rekordly-mediabudget-'));
+      const { repo } = createRepo();
+      const resolveStream = vi.fn(
+        async (_job: RecordingJobRecord): Promise<StreamObject | null> => null,
+      );
+      const { service, fakeYtDlp } = createService({
+        repo,
+        outputDir,
+        resolveStream,
+        minMeaningfulCaptureSeconds: 0,
+      });
+      service.updateSettings({ retryDelay: 20 });
+      const fixtureBytes = fixturePath as string;
+      fakeYtDlp.download.mockImplementation(
+        async (_jobId: string, _url: string, outputPath: string) => {
+          await copyFile(fixtureBytes, outputPath);
+          throw new AppError({
+            code: 'FFMPEG_HLS_DOWNLOAD_FAILED',
+            message: 'live capture stalled — no media progress for 90s (connection stalled), restarting capture',
+            recoverable: true,
+          });
+        },
+      );
+
+      const jobId = await service.startRecording({ ...baseStream }, { durationMinutes: 15 });
+      expect(await waitForStatus(repo, jobId, ['failed'])).toBe('failed');
+      expect(fakeYtDlp.download.mock.calls.length).toBeGreaterThan(1);
+
+      // The FIRST generation gets the full nominal per-part cap; every
+      // RESTARTED generation carries the REMAINING media budget (the media
+      // each failed generation recorded is subtracted), never the full 900s
+      // again.
+      fakeYtDlp.download.mock.calls.forEach((call, index) => {
+        const budget = (call[3] as { durationSeconds?: number } | undefined)?.durationSeconds;
+        expect(budget).toBeDefined();
+        if (index === 0) {
+          expect(budget!).toBe(900);
+        } else {
+          expect(budget!).toBeLessThan(900);
+          const prev = (fakeYtDlp.download.mock.calls[index - 1]![3] as { durationSeconds?: number })
+            ?.durationSeconds;
+          expect(budget!).toBeLessThanOrEqual(prev!);
+        }
+      });
+    },
+  );
+
+  it('records until the stream ends when no duration is set (budget untouched)', async () => {
+    const outputDir = await mkdtemp(join(tmpdir(), 'rekordly-mediabudget-'));
+    const { repo } = createRepo();
+    const { service, fakeYtDlp } = createService({
+      repo,
+      outputDir,
+      resolveStream: async () => null,
+    });
+    service.updateSettings({ retryDelay: 10 });
+    fakeYtDlp.download.mockRejectedValue(
+      new AppError({ code: 'YTDLP_DOWNLOAD_FAILED', message: 'Connection reset by peer', recoverable: true }),
+    );
+
+    const jobId = await service.startRecording({ ...baseStream });
+    expect(await waitForStatus(repo, jobId, ['failed'])).toBe('failed');
+    for (const call of fakeYtDlp.download.mock.calls) {
+      const budget = (call[3] as { durationSeconds?: number } | undefined)?.durationSeconds;
+      expect(budget).toBeUndefined();
+    }
+  });
+});

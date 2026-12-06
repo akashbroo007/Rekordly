@@ -272,6 +272,37 @@ export function buildFormatSelector(quality?: string): string {
 const DEFAULT_LIVE_STALL_TIMEOUT_MS = 90_000;
 
 /**
+ * ponytail: extra wall-clock seconds allowed BEYOND the requested duration
+ * before the safety-net cap fires. The duration cap itself is MEDIA-based
+ * (it fires when ffmpeg's own time= reaches the requested media length), so
+ * a throttled/degraded CDN legitimately takes longer in wall time — a
+ * wall-based cap saved e.g. 7 minutes out of a requested 15-minute
+ * recording (chaturbate 2026-12-06). The slack only bounds pathological
+ * cases (e.g. time= parsing never advancing); stalled captures are bounded
+ * by the stall watchdog anyway.
+ */
+const DEFAULT_DURATION_WALL_SLACK_SECONDS = 1800;
+
+/** ponytail: parse an ffmpeg progress `time=` value (HH:MM:SS.cc or SS.cc)
+ * to seconds. Garbage/NaN/negative (ffmpeg prints absurd values for broken
+ * sources) collapses to 0 — the cap only reacts to real media progress. */
+export function parseFfmpegTimeSeconds(raw: string): number {
+  const value = raw.trim();
+  if (!value || value.startsWith('-')) return 0;
+  const parts = value.split(':').map((p) => Number.parseFloat(p));
+  if (parts.some((p) => !Number.isFinite(p))) return 0;
+  if (parts.length === 3) {
+    const [h, m, s] = parts as [number, number, number];
+    return h * 3600 + m * 60 + s;
+  }
+  if (parts.length === 2) {
+    const [m, s] = parts as [number, number];
+    return m * 60 + s;
+  }
+  return parts[0]!;
+}
+
+/**
  * ponytail: URLs whose HLS edge deadlocks the ffmpeg master build under
  * `-reconnect_streamed` — the streamed reconnect re-issues the playlist GET
  * through an already-closed pipeline and the edge answers instant EOF, so the
@@ -843,13 +874,22 @@ export class YtDlpService extends EventEmitter<YtDlpEvents> {
         }
       };
 
-      // ponytail: duration cap via graceful stop (see download()).
+      // ponytail: duration cap is MEDIA-based — it fires when ffmpeg's own
+      // time= (media written to the output) reaches the remaining budget,
+      // NOT when wall time does: a throttled/degraded CDN serves fewer media
+      // minutes per wall minute, and a wall-based cap cut a requested
+      // 15-minute recording to 7 saved minutes (chaturbate 2026-12-06).
+      // The timer below is only a safety net for streams whose time= never
+      // advances (parse failure / trickle starvation) — genuinely stalled
+      // captures are bounded by the stall watchdog.
       let durationTimer: ReturnType<typeof setTimeout> | undefined;
+      let outputMediaSeconds = 0;
+      let mediaCapFired = false;
       if (options.durationSeconds !== undefined && options.durationSeconds > 0) {
         durationTimer = setTimeout(() => {
           this.durationCappedJobs.add(jobId);
           this.stopDownload(jobId);
-        }, Math.floor(options.durationSeconds) * 1000);
+        }, (Math.floor(options.durationSeconds) + DEFAULT_DURATION_WALL_SLACK_SECONDS) * 1000);
         durationTimer.unref?.();
       }
 
@@ -889,6 +929,25 @@ export class YtDlpService extends EventEmitter<YtDlpEvents> {
         // ponytail: parse ffmpeg progress lines like:
         // frame=  100 fps= 65 q=-1.0 size=    1792KiB time=00:00:07.27 bitrate=2018.5kbits/s speed=4.74x
         for (const line of text.split('\n')) {
+          // ponytail: track the MEDIA timeline (ffmpeg's own time=) — the
+          // duration cap fires on this, not on wall time (see above).
+          const timeMatch = line.match(/time=(-?\s?)(-?[\d:.]+)/);
+          if (timeMatch !== null) {
+            const seconds = parseFfmpegTimeSeconds(timeMatch[2]!);
+            if (
+              seconds > outputMediaSeconds &&
+              !mediaCapFired &&
+              options.durationSeconds !== undefined &&
+              options.durationSeconds > 0 &&
+              seconds >= options.durationSeconds
+            ) {
+              mediaCapFired = true;
+              this.durationCappedJobs.add(jobId);
+              this.stopDownload(jobId);
+            } else if (seconds > outputMediaSeconds) {
+              outputMediaSeconds = seconds;
+            }
+          }
           if (!line.includes('time=') || !line.includes('size=')) continue;
           const sizeMatch = line.match(/size=\s*(\d+)(\w+)/);
           const bitrateMatch = line.match(/bitrate=\s*([\d.]+)(\w+)/);
