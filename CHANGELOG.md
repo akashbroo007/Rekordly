@@ -2,6 +2,12 @@
 
 All notable changes to the Rekordly desktop app. Versions follow the GitHub release tags (`v<version>`); the release notes for each tag are extracted from the matching section below.
 
+## 1.1.5
+
+### Fixed
+
+- **A requested 15-minute recording could save a 7-minute file when the CDN was degraded.** A verified session (chaturbate 2026-12-06) delivered media at ~half realtime — plus a platform outage swallowed ~3 minutes of recovery wait — so a wall-clock duration cap stopped the capture right as the network was still serving, and the user got whatever media fit in the wall window instead of what they asked for. The duration cap is now **media-based**: it fires when ffmpeg's own media timeline reaches the requested length, letting the capture legitimately take longer in wall time on a slow network (bounded by a 30-minute safety net; genuine stream endings and stall recovery still finalize normally). Each restarted generation carries the **remaining** media budget, so re-resolve continuity can't inflate the length either. Validated end-to-end with a real 15-minute recording of a live model: 15:01 wall → 15:01 saved media (547 MB), zero gaps.
+
 ## 1.1.4
 
 ### Fixed
