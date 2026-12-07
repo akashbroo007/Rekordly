@@ -51,7 +51,6 @@ export const navLinks = [
   { label: "Marketplace", href: "/marketplace" },
   { label: "Docs", href: "/docs" },
   { label: "Blog", href: "/blog" },
-  { label: "Record", href: "/record" },
   { label: "Download", href: "/download" },
 ] as const;
 

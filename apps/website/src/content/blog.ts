@@ -233,9 +233,9 @@ Install, add one creator, flip the switch, sleep. The capture will be in the lib
   },
   {
     slug: "bongacams-recorder",
-    title: "Recording BongaCams shows automatically (free setup)",
+    title: "BongaCams recorder — free, open source, automatic",
     description:
-      "Set up automatic BongaCams recording in one evening: Rekordly checks models for you and captures every show at original quality on Windows. Free and open source.",
+      "Set up automatic BongaCams recording: Rekordly watches the models for you and captures every show at original quality on Windows. Free, open source on GitHub.",
     category: "Guides",
     date: "2026-10-03",
     updated: "2026-10-06",
@@ -291,9 +291,9 @@ If Stripchat and Chaturbate are also on your rotation, the flows in the [Stripch
   },
   {
     slug: "chaturbate-recorder",
-    title: "Getting clean Chaturbate recordings (without screen capture)",
+    title: "Chaturbate Recorder for Windows — free & automatic",
     description:
-      "Record Chaturbate automatically in broadcast quality: Rekordly starts recording when a broadcaster goes live, downloads VODs and clips, and keeps it all in a local library.",
+      "Chaturbate recorder for Windows: Rekordly starts recording the moment a broadcaster goes live, keeps their broadcast quality, and downloads VODs and clips.",
     category: "Guides",
     date: "2026-09-27",
     updated: "2026-09-29",

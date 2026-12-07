@@ -121,9 +121,6 @@ importers:
       highlight.js:
         specifier: ^11.11.0
         version: 11.12.0
-      hls.js:
-        specifier: ^1.7.3
-        version: 1.7.3
       lenis:
         specifier: ^1.3.26
         version: 1.3.26(react@19.2.8)
@@ -2892,6 +2889,9 @@ packages:
     resolution: {integrity: sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg==}
     engines: {node: '>=12.0.0'}
 
+  hls.js@1.7.2:
+    resolution: {integrity: sha512-CW/pPvSOFIRsosbwxrYaE9ERmpTo5fbTqL7wCvuCFlqW1Bmb1K5fXsY7yiH95rmlr4rVuA7UXHbM/cIXQ6AXwg==}
+
   hls.js@1.7.3:
     resolution: {integrity: sha512-MsPlx6yVW4Qv4C7mEVou4/gk/5cN2dVxOTnrNjPSmyH2f0Ln+/UkG10Ax1PE6OvrmTVPKgQYozTtBaPOuCzq7A==}
 
@@ -5514,7 +5514,7 @@ snapshots:
       cross-env: 7.0.3
       detect-gpu: 5.0.70
       glsl-noise: 0.0.0
-      hls.js: 1.7.3
+      hls.js: 1.7.2
       maath: 0.10.8(@types/three@0.178.1)(three@0.178.0)
       meshline: 3.3.1(three@0.178.0)
       react: 19.2.8
@@ -6870,6 +6870,8 @@ snapshots:
   highlight.js@11.11.2: {}
 
   highlight.js@11.12.0: {}
+
+  hls.js@1.7.2: {}
 
   hls.js@1.7.3: {}
 

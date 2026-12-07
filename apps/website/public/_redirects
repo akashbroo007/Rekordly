@@ -1,1 +1,6 @@
+# Canonical host: www and apex both serve this project (Search Console shows
+# both indexed, splitting signals). Force the apex before any other rule.
+https://www.rekordly.in/*  https://rekordly.in/:splat  301!
+
+# SPA fallback — every other route renders the client app.
 /*    /index.html   200
