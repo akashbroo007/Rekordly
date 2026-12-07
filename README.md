@@ -85,6 +85,15 @@ Safety rails included:
 - Audio-only (MP3) extraction and per-URL quality probing
 - Pause / resume / retry, priorities, and bandwidth limits
 
+### Browser Recorder (free, no install)
+
+[`rekordly.in/record`](https://rekordly.in/record) records a direct HLS/MP4
+stream with nothing but the browser — useful when you cannot install the
+desktop app. Paste the link, press record, save the file. It is a static page:
+no account, no backend, no upload, and no hosting cost. See
+[`docs/WEB_RECORDER.md`](docs/WEB_RECORDER.md) for the capture pipeline and the
+optional free CORS proxy.
+
 ### Library & Analytics
 
 - Searchable library with tags, collections, favorites, and notes

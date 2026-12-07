@@ -18,6 +18,7 @@ const DownloadPage = lazy(() => import("./pages/DownloadPage"));
 const AdultStreamRecordingPage = lazy(
   () => import("./pages/AdultStreamRecordingPage"),
 );
+const RecordPage = lazy(() => import("./record/RecordPage"));
 const ContactPage = lazy(() => import("./pages/ContactPage"));
 const RoadmapPage = lazy(() => import("./pages/RoadmapPage"));
 const TermsPage = lazy(() => import("./pages/legal/TermsPage"));
@@ -117,6 +118,14 @@ export default function App() {
             element={
               <Lazy>
                 <DownloadPage />
+              </Lazy>
+            }
+          />
+          <Route
+            path="/record"
+            element={
+              <Lazy>
+                <RecordPage />
               </Lazy>
             }
           />
