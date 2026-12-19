@@ -44,7 +44,11 @@ Fetch $ytDlpUrl 'yt-dlp.exe'
 
 # ffmpeg - static essentials build (ffmpeg.exe is all Rekordly uses;
 # ffprobe/ffplay are not needed but are inside the same archive)
-$ffmpegUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip'
+# ponytail: BtbN/FFmpeg-Builds moved to FFmpeg-Builds/FFmpeg-Builds. Use the
+# rolling `latest` release asset, not /releases/latest/download: the newest
+# autobuild release appears seconds before its assets finish uploading, so
+# /latest can redirect to a 404 mid-build (seen live on v1.1.6).
+$ffmpegUrl = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip'
 $zipPath = Join-Path $env:TEMP 'rekordly-ffmpeg.zip'
 Write-Host "+ downloading $ffmpegUrl"
 Invoke-WebRequest -Uri $ffmpegUrl -OutFile $zipPath -UseBasicParsing `
