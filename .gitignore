@@ -1,6 +1,9 @@
 # Environment variables
 .env
 
+# Google Search Console service-account key — never commit
+*gsc*key*.json
+
 # Wrangler local dev secrets
 .dev.vars
 .wrangler/
@@ -56,5 +59,9 @@ apps/desktop/resources/binaries/*.exe
 # Old/backup files
 *.old
 *.backup
+
+# Scratch scripts / throwaway artifacts (keep the repo root clean)
+*.tmp.*
+
 # Plugin marketplace zip artifacts (canonical zips live in website public/);
 plugins/*/artifacts/

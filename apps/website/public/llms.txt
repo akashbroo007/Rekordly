@@ -60,4 +60,4 @@ site through the community plugin system and its typed SDK.
 - [Terms of Service](https://rekordly.in/terms): license scope and acceptable use
 - [Privacy Policy](https://rekordly.in/privacy): what data exists (almost none) and where it lives
 - [GitHub repository](https://github.com/akashbroo007/Rekordly): source code, issues, and releases
-- [Changelog](https://github.com/akashbroo007/Rekordly/blob/main/docs/CHANGELOG.md): release history
+- [Changelog](https://github.com/akashbroo007/Rekordly/blob/main/CHANGELOG.md): release history

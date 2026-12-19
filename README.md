@@ -269,7 +269,7 @@ Full docs live in [`docs/`](docs/):
 - [`PLUGIN_GUIDE.md`](docs/PLUGIN_GUIDE.md) — how to write a site plugin
 - [`TECH_STACK.md`](docs/TECH_STACK.md) — tooling rationale
 - [`DESIGN.md`](docs/DESIGN.md) — UI/UX design notes
-- [`CHANGELOG.md`](docs/CHANGELOG.md) — release history
+- [`CHANGELOG.md`](CHANGELOG.md) — release history (repo root)
 
 ---
 

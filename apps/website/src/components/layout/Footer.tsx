@@ -24,7 +24,7 @@ const footerNav = [
       { label: "Documentation", href: "/docs" },
       { label: "Blog", href: "/blog" },
       { label: "Roadmap", href: "/roadmap" },
-      { label: "Changelog", href: `${site.repoUrl}/blob/main/docs/CHANGELOG.md` },
+      { label: "Changelog", href: `${site.repoUrl}/blob/main/CHANGELOG.md` },
       { label: "Plugin guide", href: site.pluginGuideUrl },
     ],
   },
