@@ -559,11 +559,12 @@ const plugin: Plugin = {
         }));
 
         // ponytail: the master's video variants carry NO audio (separate
-        // EXT-X-MEDIA renditions) and the master URL 403s for ffmpeg itself
-        // (browser-fingerprinted edge). A local mux proxy fetches the master
-        // via Node and serves a synthesized master (video variant + audio
-        // rendition) the recorder CAN consume.
-        let streamUrl: string;
+        // EXT-X-MEDIA renditions), and the live edge now serves EVERYTHING
+        // (master, chunklists, segments) only over bare-header HTTP/2 — ffmpeg
+        // is HTTP/1.1-only, so any direct CDN URL is refused. The local mux
+        // proxy carries the whole stream: it fetches the master over HTTP/2,
+        // serves a synthesized master (best video variant + its audio
+        // rendition) and relays every playlist/segment ffmpeg asks for.
         const modelKey = username.toLowerCase();
         const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
         const proxy = new HlsMuxProxy(masterUrl, {
@@ -578,24 +579,20 @@ const plugin: Plugin = {
             activeProxies.delete(modelKey);
           },
         });
-        let started = false;
         try {
           await proxy.start();
-          started = true;
         } catch (e) {
-          ctx?.logger.warn(`chaturbate: hls mux proxy failed to start: ${e}`);
           void proxy.stop().catch(() => undefined);
+          // ponytail: no fallback to a direct CDN URL — the edge 403s ffmpeg's
+          // HTTP/1.1 outright, so that path only burns recording retries.
+          // Fail loudly with the real reason instead.
+          throw new Error(`Chaturbate stream relay could not start: ${e instanceof Error ? e.message : String(e)}`);
         }
-        if (started) {
-          for (const evicted of activeProxies.set(modelKey, proxy)) {
-            ctx?.logger.debug(`chaturbate: stopping replaced/evicted proxy for ${evicted.key}`);
-            void evicted.proxy.stop().catch(() => undefined);
-          }
-          streamUrl = proxy.url;
-        } else {
-          // Legacy fallback: best video-only variant — records silent but records.
-          streamUrl = await resolveStreamUrl(masterUrl);
+        for (const evicted of activeProxies.set(modelKey, proxy)) {
+          ctx?.logger.debug(`chaturbate: stopping replaced/evicted proxy for ${evicted.key}`);
+          void evicted.proxy.stop().catch(() => undefined);
         }
+        const streamUrl = proxy.url;
         ctx?.logger.debug(`chaturbate: stream extracted for ${username}: ${streamUrl.substring(0, 80)}...`);
 
         return {

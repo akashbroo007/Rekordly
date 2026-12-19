@@ -1,9 +1,9 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
+import Module, { createRequire } from 'node:module';
 import type { Logger } from '@rekordly/shared';
 import type { Plugin, PluginManifest } from '@rekordly/plugin-sdk';
-import { parsePluginManifest } from '@rekordly/plugin-sdk';
+import * as pluginSdk from '@rekordly/plugin-sdk';
 import { pluginError } from './helpers';
 
 export interface DiscoveredPlugin {
@@ -20,6 +20,24 @@ const MANIFEST_FILE = 'manifest.json';
  * loaded by absolute path.
  */
 const pluginRequire = createRequire(join(process.cwd(), 'plugin-loader.js'));
+
+/**
+ * Installed plugins are copied without node_modules (manager.install strips
+ * it), so a plugin built with plain tsc cannot resolve '@rekordly/plugin-sdk'
+ * from userData/plugins/<id>/dist. Hand every plugin's require of the SDK the
+ * host's own already-loaded copy: no filesystem layout is assumed and the
+ * plugin shares the app's SDK instance (ProxyRegistry class identity, etc.).
+ */
+const SDK_PACKAGE = '@rekordly/plugin-sdk';
+type ModuleLoad = (this: unknown, request: string, parent: unknown, isMain: boolean) => unknown;
+const moduleInternals = Module as unknown as { _load: ModuleLoad };
+const originalModuleLoad = moduleInternals._load;
+moduleInternals._load = function (request: string, parent: unknown, isMain: boolean): unknown {
+  if (request === SDK_PACKAGE) {
+    return pluginSdk;
+  }
+  return originalModuleLoad.call(this, request, parent, isMain);
+};
 
 /** Compares semver strings; returns <0, 0, >0 (missing parts default to 0). */
 export function compareSemver(a: string, b: string): number {
@@ -77,7 +95,7 @@ export class PluginLoader {
   readManifest(dir: string): PluginManifest {
     const file = join(dir, MANIFEST_FILE);
     try {
-      return parsePluginManifest(JSON.parse(readFileSync(file, 'utf8')) as unknown);
+      return pluginSdk.parsePluginManifest(JSON.parse(readFileSync(file, 'utf8')) as unknown);
     } catch (error) {
       throw pluginError('PLUGIN_MANIFEST_INVALID', `Invalid manifest at ${file}`, { cause: error });
     }
@@ -96,9 +114,13 @@ export class PluginLoader {
       delete pluginRequire.cache[resolved];
       loaded = pluginRequire(resolved);
     } catch (error) {
-      throw pluginError('PLUGIN_LOAD_FAILED', `Failed to load plugin entry: ${entry}`, {
-        cause: error,
-      });
+      const reason =
+        error instanceof Error ? (error.message.split('\n')[0] ?? '').trim() : '';
+      throw pluginError(
+        'PLUGIN_LOAD_FAILED',
+        `Failed to load plugin entry: ${entry}${reason === '' ? '' : ` (${reason})`}`,
+        { cause: error },
+      );
     }
 
     const candidate = (loaded as { default?: unknown }).default ?? loaded;
