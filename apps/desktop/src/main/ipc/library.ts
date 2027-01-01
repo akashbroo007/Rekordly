@@ -1,13 +1,10 @@
-import { existsSync, unlinkSync, statSync, readdirSync } from 'node:fs';
-import { join, extname, basename, relative } from 'node:path';
+import { existsSync, unlinkSync } from 'node:fs';
 import { ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@rekordly/shared';
-import type { Logger } from '@rekordly/shared';
 import type { IpcContext } from './context';
-import { pruneMissingRecordings } from './media-sync';
-import type { LibraryFilters, LibrarySort, RecordingRepo } from '@rekordly/database';
-
-const MEDIA_EXTENSIONS = new Set(['.mp4', '.mkv', '.webm', '.avi', '.mov', '.flv', '.wmv', '.m4v', '.ts', '.mpg', '.mpeg']);
+import { reconcileRecordings } from './media-sync';
+import { scanRecordingsFolder } from './library-scan';
+import type { LibraryFilters, LibrarySort } from '@rekordly/database';
 
 function trusted(event: IpcMainInvokeEvent, getWindow: IpcContext['getWindow']): void {
   const win = getWindow();
@@ -23,9 +20,9 @@ function isString(value: unknown): value is string {
 export function registerLibraryIpc({ getWindow, recordingRepo, creatorRepo, logger, dirs }: IpcContext): void {
   ipcMain.handle(IPC_CHANNELS.librarySearch, (event, filters: unknown, sort: unknown, offset: unknown, limit: unknown) => {
     trusted(event, getWindow);
-    // ponytail: drop rows whose files were deleted outside the app so the
-    // library never shows stale cards.
-    pruneMissingRecordings(recordingRepo, logger);
+    // ponytail: hide rows whose files are missing on disk (soft-hide, never
+    // delete) and restore rows whose files came back.
+    reconcileRecordings(recordingRepo, logger);
     const f = (typeof filters === 'object' && filters !== null ? filters : {}) as LibraryFilters;
     const s = (typeof sort === 'object' && sort !== null ? sort : { field: 'createdAt', direction: 'desc' }) as LibrarySort;
     const o = typeof offset === 'number' ? offset : 0;
@@ -226,90 +223,3 @@ export function registerLibraryIpc({ getWindow, recordingRepo, creatorRepo, logg
   });
 }
 
-/**
- * ponytail: scan the recordings output folder for media files not yet in the
- * library and import them. Returns counts of imported/skipped files and any
- * errors encountered.
- */
-async function scanRecordingsFolder(
-  repo: RecordingRepo,
-  logger: Logger,
-  recordingsDir: string,
-): Promise<{ imported: number; skipped: number; errors: string[] }> {
-  const result = { imported: 0, skipped: 0, errors: [] as string[] };
-
-  if (!recordingsDir || !existsSync(recordingsDir)) {
-    result.errors.push('Recordings folder does not exist or is not configured.');
-    return result;
-  }
-
-  // Build a set of existing file paths for quick lookup
-  const existingRecordings = repo.listRecordings();
-  const existingPaths = new Set(existingRecordings.map((r) => r.filePath).filter(Boolean));
-
-  // Recursively scan for media files
-  const mediaFiles = findMediaFiles(recordingsDir);
-
-  for (const filePath of mediaFiles) {
-    if (existingPaths.has(filePath)) {
-      result.skipped++;
-      continue;
-    }
-
-    try {
-      const stat = statSync(filePath);
-      const fileName = basename(filePath);
-      const platformId = inferPlatformFromPath(filePath, recordingsDir);
-      const now = new Date().toISOString();
-
-      repo.createRecording({
-        id: crypto.randomUUID(),
-        title: fileName.replace(extname(fileName), ''),
-        platformId,
-        fileName,
-        filePath,
-        status: 'completed',
-        sizeBytes: stat.size,
-        isFavorite: false,
-        createdAt: now,
-        updatedAt: now,
-      });
-
-      result.imported++;
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      result.errors.push(`Failed to import ${filePath}: ${msg}`);
-      logger.warn({ filePath, error: msg }, 'failed to import media file during folder scan');
-    }
-  }
-
-  logger.info({ imported: result.imported, skipped: result.skipped, errors: result.errors.length }, 'folder scan completed');
-  return result;
-}
-
-/** Recursively find all media files in a directory. */
-function findMediaFiles(dir: string): string[] {
-  const results: string[] = [];
-  try {
-    const entries = readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        results.push(...findMediaFiles(fullPath));
-      } else if (entry.isFile() && MEDIA_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-        results.push(fullPath);
-      }
-    }
-  } catch {
-    // Directory unreadable — skip
-  }
-  return results;
-}
-
-/** Infer platform ID from the folder structure (e.g., "twitch" from path/to/twitch/creator/file.mp4). */
-function inferPlatformFromPath(filePath: string, basePath: string): string {
-  const rel = relative(basePath, filePath);
-  const parts = rel.split(/[\\/]/);
-  // First segment after base is typically the platformId
-  return parts.length > 1 ? parts[0]! : 'unknown';
-}

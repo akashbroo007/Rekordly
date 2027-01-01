@@ -1,7 +1,7 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@rekordly/shared';
 import type { IpcContext } from './context';
-import { pruneMissingRecordings } from './media-sync';
+import { reconcileRecordings } from './media-sync';
 
 function trusted(event: IpcMainInvokeEvent, getWindow: IpcContext['getWindow']): void {
   const win = getWindow();
@@ -13,13 +13,13 @@ function trusted(event: IpcMainInvokeEvent, getWindow: IpcContext['getWindow']):
 export function registerRecordingsIpc({ getWindow, recordingRepo, logger }: IpcContext): void {
   ipcMain.handle(IPC_CHANNELS.recordingsList, (event, limit: unknown) => {
     trusted(event, getWindow);
-    pruneMissingRecordings(recordingRepo, logger);
+    reconcileRecordings(recordingRepo, logger);
     return recordingRepo.listRecordings(typeof limit === 'number' ? limit : undefined);
   });
 
   ipcMain.handle(IPC_CHANNELS.recordingsRecent, (event, limit: unknown) => {
     trusted(event, getWindow);
-    pruneMissingRecordings(recordingRepo, logger);
+    reconcileRecordings(recordingRepo, logger);
     return recordingRepo.recentRecordings(typeof limit === 'number' ? limit : 10);
   });
 

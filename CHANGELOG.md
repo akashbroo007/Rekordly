@@ -2,6 +2,22 @@
 
 All notable changes to the Rekordly desktop app. Versions follow the GitHub release tags (`v<version>`); the release notes for each tag are extracted from the matching section below (`scripts/extractReleaseNotes.mjs` matches the exact `## <version>` heading). This is the single changelog — history back to 0.1.0 lives here too.
 
+## 1.1.7
+
+_Released 2027-01-01._
+
+### Fixed
+
+- **Moving recording files away no longer destroys your Library entries ([#5](https://github.com/akashbroo007/Rekordly/issues/5)).** The startup reconcile pass used to **hard-delete** the database row of every recording whose file was missing from disk. Copying files to a backup or external drive and launching the app permanently removed them from the Library — copying the files back brought nothing back, because the metadata was gone. Now a missing file only marks the row as hidden (`missing_at`) and keeps everything: title, creator, tags, notes, watch progress. When the file returns to its original path, the next reconcile pass clears the marker and the recording is visible and playable again automatically. Completed rows with no file path are also hidden instead of showing up as dead cards that silently fail to play.
+- **Folder scan now re-links recordings instead of importing duplicates.** Scanner results gained a `relinked` count (shown in the "Folder Scan Complete" toast). A file found in the recordings folder whose name matches a hidden/missing row is linked back to that row — same metadata, no duplicate card — and orphan files are still imported as before.
+- **Recording resume reuses the existing row.** Reviving a recording whose row was hidden no longer creates a second Library entry.
+- **Stripchat now records the highest compatible resolution ([#6](https://github.com/akashbroo007/Rekordly/issues/6)).** The plugin recorded whatever variant the headless browser player happened to request, and its small viewport usually made that 720p — even when 1080p or "Best" was selected, so a file named 1080p contained 1280x720 video. The plugin now fetches the stream's master playlist itself, ranks its variants (H.264 preferred — AV1/HEVC break recording and playback on many systems — then the original `source` stream, then highest resolution, then bandwidth), signs the best variant with the captured `pkey`/`psch`, and verifies it really is a live media playlist before recording. The other variants are exposed as quality options, so the chosen quality is what actually gets recorded.
+
+### Changed
+
+- Database migration `0014_recording_missing_marker` adds `recordings.missing_at` (applied automatically on first launch; existing installs self-migrate).
+- Added test suites (Vitest) for the Library reconcile/re-link behavior (`apps/desktop/src/main/ipc/media-sync.test.ts`, `library-scan.test.ts`) and for Stripchat master-playlist variant selection (`plugins/stripchat/src/playlist.test.ts`).
+
 ## 1.1.6
 
 _Released 2026-12-19._

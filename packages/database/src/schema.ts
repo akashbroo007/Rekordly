@@ -225,6 +225,13 @@ export const recordings = sqliteTable(
     editHistory: text('edit_history'),
     startedAt: text('started_at'),
     endedAt: text('ended_at'),
+    /**
+     * ponytail: ISO timestamp set by the Library reconcile pass when the
+     * recording's file is not found on disk. The row is hidden from Library
+     * queries but kept in the DB (title, tags, notes, watch progress) so a
+     * file that comes back restores the entry automatically. NULL = present.
+     */
+    missingAt: text('missing_at'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },

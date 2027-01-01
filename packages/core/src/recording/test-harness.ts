@@ -35,6 +35,15 @@ export function createRepo() {
       if (existing !== undefined) recordings.set(id, { ...existing, ...patch });
     },
     listRecordings: (): RecordingRecord[] => [...recordings.values()],
+    listAllRecordings: (): RecordingRecord[] => [...recordings.values()],
+    markRecordingMissing: (id: string, missingAt: string): void => {
+      const existing = recordings.get(id);
+      if (existing !== undefined) recordings.set(id, { ...existing, missingAt });
+    },
+    clearRecordingMissing: (id: string): void => {
+      const existing = recordings.get(id);
+      if (existing !== undefined) recordings.set(id, { ...existing, missingAt: null });
+    },
     getRecording: (id: string): RecordingRecord | undefined => recordings.get(id),
     removeRecording: (id: string): void => {
       recordings.delete(id);

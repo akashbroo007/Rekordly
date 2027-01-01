@@ -51,7 +51,10 @@ export function createDatabase(dbPath: string): DatabaseHandle {
  * so it is safe to run on every boot.
  */
 const REQUIRED_COLUMNS: Record<string, { name: string; ddl: string }[]> = {
-  recordings: [{ name: 'stream_type', ddl: 'ALTER TABLE `recordings` ADD COLUMN `stream_type` text' }],
+  recordings: [
+    { name: 'stream_type', ddl: 'ALTER TABLE `recordings` ADD COLUMN `stream_type` text' },
+    { name: 'missing_at', ddl: 'ALTER TABLE `recordings` ADD COLUMN `missing_at` text' },
+  ],
   recording_jobs: [{ name: 'stream_type', ddl: 'ALTER TABLE `recording_jobs` ADD COLUMN `stream_type` text' }],
 };
 

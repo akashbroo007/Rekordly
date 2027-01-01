@@ -2092,12 +2092,16 @@ export class RecordingService extends EventEmitter<RecordingServiceEvents> {
       isFavorite: false,
       startedAt: jobRecord?.startedAt,
       endedAt: now,
+      // ponytail: the file exists (checked above) — revive a row that the
+      // reconcile pass had hidden as missing.
+      missingAt: null,
       updatedAt: now,
     };
 
     // ponytail: resumed sessions refresh the existing row instead of
-    // creating a duplicate Library entry.
-    const existing = this.repo.listRecordings().find((r) => r.jobId === jobId);
+    // creating a duplicate Library entry. Include hidden rows so a revived
+    // recording reuses its old metadata instead of duplicating.
+    const existing = this.repo.listAllRecordings().find((r) => r.jobId === jobId);
     if (existing !== undefined) {
       this.repo.updateRecording(existing.id, fields);
       return { recordingId: existing.id };

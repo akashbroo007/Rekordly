@@ -1,5 +1,5 @@
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
-import { and, asc, count, desc, eq, isNotNull, isNull, like, or, sql, inArray, type SQL } from 'drizzle-orm';
+import { and, asc, count, desc, eq, isNotNull, isNull, like, ne, or, sql, inArray, type SQL } from 'drizzle-orm';
 import { collectionRecordings, recordingJobs, recordings, recordingTags, tags } from '../schema';
 
 export interface RecordingJobRecord {
@@ -59,6 +59,8 @@ export interface RecordingRecord {
   editHistory?: string | null;
   startedAt?: string | null;
   endedAt?: string | null;
+  /** ponytail: set when the file was not found on disk; rows stay in the DB but are hidden from the Library. */
+  missingAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -98,7 +100,14 @@ export interface RecordingRepo {
   createRecording(recording: RecordingRecord): void;
   updateRecording(id: string, patch: Partial<RecordingRecord>): void;
   removeRecording(id: string): void;
+  /** Mark a row as missing on disk without deleting it (hidden, restorable). */
+  markRecordingMissing(id: string, missingAt: string): void;
+  /** Clear the missing marker once the file is back on disk. */
+  clearRecordingMissing(id: string): void;
+  /** Visible recordings only: hides missing rows and completed rows with no file path. */
   listRecordings(limit?: number): RecordingRecord[];
+  /** Every row, including hidden/missing ones — for reconcile, scans and resume lookups. */
+  listAllRecordings(limit?: number): RecordingRecord[];
   countByStatus(): Record<string, number>;
   recentRecordings(limit: number): RecordingRecord[];
   getRecording(id: string): RecordingRecord | undefined;
@@ -173,7 +182,24 @@ export function createRecordingRepo(orm: BetterSQLite3Database): RecordingRepo {
       orm.delete(recordings).where(eq(recordings.id, id)).run();
     },
 
+    markRecordingMissing(id: string, missingAt: string): void {
+      orm.update(recordings).set({ missingAt }).where(eq(recordings.id, id)).run();
+    },
+
+    clearRecordingMissing(id: string): void {
+      orm.update(recordings).set({ missingAt: null }).where(eq(recordings.id, id)).run();
+    },
+
     listRecordings(limit?: number): RecordingRecord[] {
+      const query = orm
+        .select()
+        .from(recordings)
+        .where(visibleRecordingWhere())
+        .orderBy(desc(recordings.startedAt));
+      return (limit !== undefined ? query.limit(limit) : query).all();
+    },
+
+    listAllRecordings(limit?: number): RecordingRecord[] {
       const query = orm.select().from(recordings).orderBy(desc(recordings.startedAt));
       return (limit !== undefined ? query.limit(limit) : query).all();
     },
@@ -182,6 +208,7 @@ export function createRecordingRepo(orm: BetterSQLite3Database): RecordingRepo {
       const rows = orm
         .select({ status: recordings.status, count: count() })
         .from(recordings)
+        .where(visibleRecordingWhere())
         .groupBy(recordings.status)
         .all();
       const result: Record<string, number> = {};
@@ -195,6 +222,7 @@ export function createRecordingRepo(orm: BetterSQLite3Database): RecordingRepo {
       return orm
         .select()
         .from(recordings)
+        .where(visibleRecordingWhere())
         .orderBy(desc(recordings.startedAt))
         .limit(limit)
         .all();
@@ -207,21 +235,12 @@ export function createRecordingRepo(orm: BetterSQLite3Database): RecordingRepo {
     searchLibrary(filters: LibraryFilters, sort: LibrarySort, offset: number, limit: number): RecordingRecord[] {
       const where = buildLibraryWhere(filters);
       const orderClause = buildSortClause(sort);
-
-      if (where !== undefined) {
-        return orm.select().from(recordings).where(where).orderBy(orderClause).limit(limit).offset(offset).all();
-      }
-      return orm.select().from(recordings).orderBy(orderClause).limit(limit).offset(offset).all();
+      return orm.select().from(recordings).where(where).orderBy(orderClause).limit(limit).offset(offset).all();
     },
 
     countLibrary(filters: LibraryFilters): number {
       const where = buildLibraryWhere(filters);
-
-      if (where !== undefined) {
-        const result = orm.select({ count: count() }).from(recordings).where(where).get();
-        return result?.count ?? 0;
-      }
-      const result = orm.select({ count: count() }).from(recordings).get();
+      const result = orm.select({ count: count() }).from(recordings).where(where).get();
       return result?.count ?? 0;
     },
 
@@ -303,7 +322,7 @@ export function createRecordingRepo(orm: BetterSQLite3Database): RecordingRepo {
           lastRecordedAt: sql<string | null>`max(${recordings.createdAt})`,
         })
         .from(recordings)
-        .where(eq(recordings.creatorId, creatorId))
+        .where(and(eq(recordings.creatorId, creatorId), visibleRecordingWhere()))
         .get();
       return {
         recordingCount: row?.recordingCount ?? 0,
@@ -315,8 +334,22 @@ export function createRecordingRepo(orm: BetterSQLite3Database): RecordingRepo {
   };
 }
 
-function buildLibraryWhere(filters: LibraryFilters): SQL<unknown> | undefined {
-  const conditions: SQL<unknown>[] = [];
+/**
+ * Rows the Library/UI may show: not marked missing on disk, and not a
+ * completed row whose file path is empty (a dead card that can never play).
+ */
+function visibleRecordingWhere(): SQL<unknown> {
+  return and(
+    isNull(recordings.missingAt),
+    or(
+      ne(recordings.status, 'completed'),
+      and(isNotNull(recordings.filePath), ne(recordings.filePath, '')),
+    ),
+  )!;
+}
+
+function buildLibraryWhere(filters: LibraryFilters): SQL<unknown> {
+  const conditions: SQL<unknown>[] = [visibleRecordingWhere()];
 
   if (filters.search) {
     const pattern = `%${filters.search}%`;
@@ -367,9 +400,8 @@ function buildLibraryWhere(filters: LibraryFilters): SQL<unknown> | undefined {
     conditions.push(sql`${recordings.createdAt} <= ${filters.dateTo}`);
   }
 
-  if (conditions.length === 0) return undefined;
-  if (conditions.length === 1) return conditions[0];
-  return and(...conditions);
+  if (conditions.length === 1) return conditions[0]!;
+  return and(...conditions)!;
 }
 
 /** ponytail: explicit allowlist — dynamic table indexing + raw sql templates

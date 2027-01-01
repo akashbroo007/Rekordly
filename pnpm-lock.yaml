@@ -100,6 +100,9 @@ importers:
       vite:
         specifier: ^6.3.0
         version: 6.4.3(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(tsx@4.23.1)(yaml@2.9.0)
+      vitest:
+        specifier: ^3.2.0
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(supports-color@10.2.2)(tsx@4.23.1)(yaml@2.9.0)
 
   apps/website:
     dependencies:
@@ -389,6 +392,9 @@ importers:
       '@rekordly/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
+      vitest:
+        specifier: ^3.2.0
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@24.13.3)(jiti@2.7.0)(lightningcss@1.32.0)(supports-color@10.2.2)(tsx@4.23.1)(yaml@2.9.0)
 
   plugins/tango:
     devDependencies:

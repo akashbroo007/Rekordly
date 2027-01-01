@@ -402,7 +402,7 @@ export function LibraryPage() {
                       pushToast({
                         level: result.errors.length > 0 ? 'warn' : 'info',
                         title: 'Folder Scan Complete',
-                        message: `Imported ${result.imported} file(s), skipped ${result.skipped}.`,
+                        message: `Imported ${result.imported} file(s), re-linked ${result.relinked}, skipped ${result.skipped}.`,
                       });
                       void queryClient.invalidateQueries({ queryKey: ['library'] });
                     }}

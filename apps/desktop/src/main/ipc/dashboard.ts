@@ -1,7 +1,7 @@
 import { ipcMain, type IpcMainInvokeEvent } from 'electron';
 import { IPC_CHANNELS } from '@rekordly/shared';
 import type { IpcContext } from './context';
-import { pruneMissingRecordings, pruneMissingDownloads } from './media-sync';
+import { reconcileRecordings, pruneMissingDownloads } from './media-sync';
 
 function trusted(event: IpcMainInvokeEvent, getWindow: IpcContext['getWindow']): void {
   const win = getWindow();
@@ -15,7 +15,7 @@ export function registerDashboardIpc({ getWindow, creatorRepo, recordingRepo, do
     trusted(event, getWindow);
     // ponytail: reconcile with disk first so externally deleted files don't
     // keep stale rows alive in the stats.
-    pruneMissingRecordings(recordingRepo, logger);
+    reconcileRecordings(recordingRepo, logger);
     const creators = creatorRepo.list();
     const statusCounts = recordingRepo.countByStatus();
     // ponytail: same set the UI counts as "Active" (recordings.tsx

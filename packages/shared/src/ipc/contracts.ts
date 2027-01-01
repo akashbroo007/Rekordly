@@ -806,6 +806,8 @@ export interface RecordingDto {
   editHistory?: string | null;
   startedAt?: string | null;
   endedAt?: string | null;
+  /** Set when the file was not found on disk; hidden from the Library until it returns. */
+  missingAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -1468,8 +1470,8 @@ export interface DesktopApi {
     verifyFile(recordingId: string): Promise<FileVerificationResultDto>;
     refreshMetadata(recordingId: string): Promise<RecordingDto>;
     regenerateThumbnails(ids: string[]): Promise<void>;
-    /** Scan the recordings output folder and import any media files not yet in the library. */
-    scanFolder(): Promise<{ imported: number; skipped: number; errors: string[] }>;
+    /** Scan the recordings output folder: relink missing rows by filename, then import new media files. */
+    scanFolder(): Promise<{ imported: number; relinked: number; skipped: number; errors: string[] }>;
   };
   editor: {
     /** Trim a selection into a new library entry (original untouched). */

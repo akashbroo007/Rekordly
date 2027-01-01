@@ -18,6 +18,15 @@ import { MouflonProxy } from './mouflon-proxy';
 import { ProxyRegistry } from '@rekordly/plugin-sdk';
 import { blockHeavyResources, launchHeadlessBrowser } from './browser';
 import { createPdKeyResolver } from './mouflon-cipher';
+import {
+  parseMasterPkey,
+  parseMasterPlaylist,
+  parsePkeyFromUrl,
+  parsePschFromUrl,
+  qualityOptionsForVariants,
+  signVariantUrl,
+  variantRankScore,
+} from './playlist';
 import manifest from '../manifest.json';
 
 // ponytail: the Mouflon proxy must outlive extractStream() — the host starts
@@ -652,6 +661,91 @@ async function resolveBestVariant(
   return { url: variants[0]!.url, qualityOptions };
 }
 
+/**
+ * Resolve the highest compatible variant from the stream's master playlist.
+ *
+ * The headless player often requests only a lower variant (e.g. 720p) for its
+ * small viewport, so recording the captured playlist capped recordings below
+ * the model's real quality (issue #6). Fetch the master playlist, rank its
+ * variants, sign the best one with the captured pkey, and validate that it is
+ * a live media playlist. Returns null when the master cannot be resolved so
+ * the caller can keep the captured signed playlist as a fallback.
+ */
+async function resolveHighestVariant(
+  modelId: number,
+  capturedUrl: string,
+): Promise<{
+  url: string;
+  qualityOptions: ReturnType<typeof qualityOptionsForVariants>;
+} | null> {
+  const capturedPkey = parsePkeyFromUrl(capturedUrl);
+  const capturedPsch = parsePschFromUrl(capturedUrl);
+  const headers = cdnHeaders();
+  const masterCandidates = [
+    capturedUrl,
+    ...['org', 'com', 'net', 'live'].map(
+      (tld) => `https://edge-hls.doppiocdn.${tld}/hls/${modelId}/master/${modelId}_auto.m3u8`,
+    ),
+  ];
+  let masterBody: string | null = null;
+  let masterUrl = '';
+  for (const base of masterCandidates) {
+    const attempts = capturedPkey !== null ? [base, signVariantUrl(base, capturedPkey, capturedPsch)] : [base];
+    for (const attempt of attempts) {
+      try {
+        const res = await httpGet(attempt, headers);
+        if (res.status === 200 && res.body.includes('#EXT-X-STREAM-INF')) {
+          masterBody = res.body;
+          masterUrl = attempt;
+          break;
+        }
+      } catch {
+        /* try the next master candidate */
+      }
+    }
+    if (masterBody !== null) break;
+  }
+  if (masterBody === null) {
+    ctx?.logger.debug('stripchat: master playlist unavailable — keeping captured signed playlist');
+    return null;
+  }
+
+  const variants = parseMasterPlaylist(masterBody, masterUrl);
+  if (variants.length === 0) return null;
+  const ordered = [...variants].sort((a, b) => variantRankScore(b) - variantRankScore(a));
+  const masterKey = parseMasterPkey(masterBody);
+  const pkey = capturedPkey ?? masterKey?.pkey ?? null;
+  const psch = capturedPkey !== null ? capturedPsch : (masterKey?.psch ?? 'v2');
+
+  for (const variant of ordered) {
+    const signedUrl = pkey !== null ? signVariantUrl(variant.url, pkey, psch) : variant.url;
+    try {
+      const res = await httpGet(signedUrl, headers);
+      const body = res.body;
+      const isLiveMediaPlaylist =
+        res.status === 200 &&
+        body.includes('#EXTM3U') &&
+        !body.includes('#EXT-X-STREAM-INF') &&
+        !body.includes('#EXT-X-PLAYLIST-TYPE:VOD') &&
+        !body.includes('/cpa/') &&
+        (body.includes('#EXTINF') || body.includes('#EXT-X-MOUFLON'));
+      if (isLiveMediaPlaylist) {
+        ctx?.logger.debug(
+          `stripchat: recording variant ${variant.name ?? '?'} ${variant.resolution ?? ''} ${variant.bandwidth}bps codecs=${variant.codecs ?? '?'}`,
+        );
+        return { url: signedUrl, qualityOptions: qualityOptionsForVariants(ordered, variant) };
+      }
+      ctx?.logger.debug(
+        `stripchat: variant rejected (${variant.name ?? variant.resolution ?? '?'}): not a live media playlist`,
+      );
+    } catch {
+      /* try the next-ranked variant */
+    }
+  }
+  ctx?.logger.warn('stripchat: no playable variant found in master playlist');
+  return null;
+}
+
 // ponytail: isCamAvailable=true means a PUBLICLY watchable cam. Models in
 // private/group shows still carry a streamName but isCamAvailable=false —
 // their HLS playlists are not publicly accessible, so they must count as
@@ -1115,6 +1209,11 @@ const plugin: Plugin = {
         }>;
         const captured = await captureSignedStream(info.username ?? username);
         if (captured !== null) {
+          // ponytail: the browser player may only request a lower variant
+          // (issue #6) — resolve the highest compatible variant from the
+          // master playlist and record that instead.
+          const resolved = await resolveHighestVariant(info.modelId, captured.url);
+          const playlistUrl = resolved?.url ?? captured.url;
           // ponytail: the signed playlist's segment URIs are MOUFLON-obfuscated
           // (ffmpeg cannot read them). Serve a de-obfuscated local playlist via
           // the browser-backed proxy instead of the raw CDN URL. The capture
@@ -1123,7 +1222,7 @@ const plugin: Plugin = {
           const base = getBase();
           const modelKey = (info.username ?? username).toLowerCase();
           const proxy = new MouflonProxy(
-            captured.url,
+            playlistUrl,
             `${base}/${encodeURIComponent(info.username ?? username)}`,
             {
               'User-Agent': getUserAgent(),
@@ -1169,7 +1268,9 @@ const plugin: Plugin = {
             // overwrote this with proxy.url even after a failed start.
             streamUrl = captured.url;
           }
-          qualityOptions = [{ id: 'best', label: 'Best', format: 'hls', isBest: true }];
+          qualityOptions = resolved?.qualityOptions ?? [
+            { id: 'best', label: 'Best', format: 'hls', isBest: true },
+          ];
         } else {
           // ponytail: unsigned paths serve a looping promo clip, NOT the
           // stream — "recording" one produces a dummy video. Fail loudly so
